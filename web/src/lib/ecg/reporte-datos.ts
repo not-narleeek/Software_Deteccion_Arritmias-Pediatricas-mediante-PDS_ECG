@@ -82,7 +82,7 @@ export async function hashTramo(
 
 export interface ReporteJson {
   esquema: "ecg-portal.analisis";
-  versionEsquema: 1;
+  versionEsquema: 2;
   versionPortal: string;
   versionModelo: string;
   generadoIso: string;
@@ -104,9 +104,7 @@ export interface ReporteJson {
   medidas: {
     fcLpm: number;
     rrMs: number;
-    sdnnMs: number;
-    rmssdMs: number;
-    pnn50Pct: number;
+    rmssdUshrvMs: number;
     cvRr: number;
     anchoQrsMs: number | null;
     espiculasMarcapasos: boolean | null;
@@ -137,7 +135,7 @@ export function construirReporteJson(args: {
   const rango = RANGO_EDAD[ctx.edad] || RANGO_EDAD.desconocida;
   return {
     esquema: "ecg-portal.analisis",
-    versionEsquema: 1,
+    versionEsquema: 2,
     versionPortal: VERSION_PORTAL,
     versionModelo: VERSION_MODELO,
     generadoIso: args.generadoIso ?? new Date().toISOString(),
@@ -159,9 +157,7 @@ export function construirReporteJson(args: {
     medidas: {
       fcLpm: Math.round(ctx.fc * 10) / 10,
       rrMs: Math.round(ctx.rrMedio * 10) / 10,
-      sdnnMs: Number.isFinite(ctx.sdnn) ? Math.round(ctx.sdnn * 10) / 10 : null as unknown as number,
-      rmssdMs: Number.isFinite(ctx.rmssd) ? Math.round(ctx.rmssd * 10) / 10 : null as unknown as number,
-      pnn50Pct: Number.isFinite(ctx.pnn50) ? Math.round(ctx.pnn50 * 10) / 10 : null as unknown as number,
+      rmssdUshrvMs: Number.isFinite(ctx.rmssd) ? Math.round(ctx.rmssd * 10) / 10 : null as unknown as number,
       cvRr: Math.round(ctx.cv * 10000) / 10000,
       anchoQrsMs: ctx.anchoQRS != null ? Math.round(ctx.anchoQRS * 10) / 10 : null,
       espiculasMarcapasos: ctx.espiculas,
@@ -214,7 +210,7 @@ export function resumenPlano(args: {
     `Registro: ${registro.nombre} · Derivación ${registro.derivacion} · ${fmt(registro.fs, 0)} Hz · ${fmt(registro.duracionS, 1)} s`,
     `Ritmo sugerido: ${res.clase} (${certeza} %) · margen top1−top2: ${fmt(Math.round(res.margen * 100), 0)} pts`,
     `FC ${fmt(ctx.fc, 0)} lpm (rango ${rango.label}: ${rango.lo}–${rango.hi} lpm) · RR ${fmt(ctx.rrMedio, 0)} ms · QRS ${ctx.anchoQRS != null ? `${fmt(ctx.anchoQRS, 0)} ms` : "n/d"}`,
-    `SDNN ${Number.isFinite(ctx.sdnn) ? `${fmt(ctx.sdnn, 0)} ms` : "—"} · RMSSD ${Number.isFinite(ctx.rmssd) ? `${fmt(ctx.rmssd, 0)} ms` : "—"} · pNN50 ${Number.isFinite(ctx.pnn50) ? `${fmt(ctx.pnn50, 0)} %` : "—"} (indicativos, ventana de 10 s)`,
+    `RMSSD ${Number.isFinite(ctx.rmssd) ? `${fmt(ctx.rmssd, 0)} ms` : "—"} (aproximación USHRV, ventana de 10 s — no HRV clínica; SDNN y pNN50 omitidos)`,
     `SQI ${fmt(Math.round(ctx.sqi.puntaje * 100), 0)} % · Picos R: ${registro.nPicos} · RR válidos: ${registro.nRR}`,
   ];
   if (res.advertencias.length) {

@@ -374,9 +374,7 @@ export function armarPdf(
     [
       ["FC media", `${fmt(d.ctx.fc, 0)} lpm`],
       ["RR medio", `${fmt(d.ctx.rrMedio, 0)} ms`],
-      ["SDNN", Number.isFinite(d.ctx.sdnn) ? `${fmt(d.ctx.sdnn, 0)} ms` : "—"],
-      ["RMSSD", Number.isFinite(d.ctx.rmssd) ? `${fmt(d.ctx.rmssd, 0)} ms` : "—"],
-      ["pNN50", Number.isFinite(d.ctx.pnn50) ? `${fmt(d.ctx.pnn50, 0)} %` : "—"],
+      ["RMSSD (USHRV)", Number.isFinite(d.ctx.rmssd) ? `${fmt(d.ctx.rmssd, 0)} ms` : "—"],
       [
         "Regularidad (CV de RR)",
         `${fmt(d.ctx.cv, 3)}${d.ctx.cv <= 0.06 ? " (regular)" : d.ctx.cv <= 0.12 ? " (mod. irregular)" : " (irregular)"}`,

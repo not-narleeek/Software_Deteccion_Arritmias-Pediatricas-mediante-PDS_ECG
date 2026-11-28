@@ -2156,13 +2156,7 @@ export function EcgAnalyzer() {
                           { t: "FC media", v: `${fmt(medidasAhora.ctx.fc, 0)} lpm` },
                           { t: "RR medio", v: `${fmt(medidasAhora.ctx.rrMedio, 0)} ms` },
                           {
-                            t: "SDNN",
-                            v: Number.isFinite(medidasAhora.ctx.sdnn)
-                              ? `${fmt(medidasAhora.ctx.sdnn, 0)} ms`
-                              : "—",
-                          },
-                          {
-                            t: "RMSSD",
+                            t: "RMSSD (USHRV)",
                             v: Number.isFinite(medidasAhora.ctx.rmssd)
                               ? `${fmt(medidasAhora.ctx.rmssd, 0)} ms`
                               : "—",
