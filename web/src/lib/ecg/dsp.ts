@@ -20,6 +20,9 @@ import { fmt } from "./signal";
 /** Frecuencia de trabajo del corpus ZZU pECG y del modelo DL (Hz). */
 export const FS_MODELO = 500;
 
+/** Ventana de análisis del proyecto (s): el modelo consume 10 s @ 500 Hz. */
+export const MAX_SEG = 10;
+
 /** Sección biquad (SOS): y[i] = b0·x[i] + b1·x[i-1] + b2·x[i-2] − a1·y[i-1] − a2·y[i-2] */
 interface SeccionBiquad {
   b0: number;

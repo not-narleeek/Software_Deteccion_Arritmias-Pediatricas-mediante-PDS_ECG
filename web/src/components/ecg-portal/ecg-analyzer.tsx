@@ -39,7 +39,8 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { leerRegistro, elegirLead, type RegistroWfdb } from "@/lib/ecg/wfdb";
-import { preprocesarParaModelo, FS_MODELO } from "@/lib/ecg/dsp";
+import { preprocesarParaModelo, FS_MODELO, MAX_SEG } from "@/lib/ecg/dsp";
+import { obtenerLectorWfdb, type ResultadoLectura } from "@/lib/ecg/lectura-worker";
 import {
   detectarPicos,
   rrDesdePicos,
@@ -94,13 +95,19 @@ import { TiraRitmo } from "./tira-demo";
    paciente sale del equipo.
    ============================================================ */
 
-const MAX_SEG = 10; // segundos analizados (ventana del proyecto)
-
 /** Tira de una derivación: señal recortada a la ventana analizada. */
 interface TiraLead {
   nombre: string;
   senal: Float32Array;
   picos: number[];
+}
+
+/** Resultado ya preprocesado por el worker: el hilo principal solo
+    ensambla el estado, sin tocar DSP. */
+interface PrevioCarga {
+  tiras: ResultadoLectura["tiras"];
+  crudas: Float32Array[];
+  pasos: string[];
 }
 
 interface EstadoSenal {
@@ -218,6 +225,10 @@ export function EcgAnalyzer() {
   const [demoCargado, setDemoCargado] = useState<TipoDemo | null>(null);
   const [demosAbierto, setDemosAbierto] = useState(false);
   const [acercaAbierto, setAcercaAbierto] = useState(false);
+  /* carga de un registro propio en curso (worker): bloquea re-entradas
+     y avisa en la zona de arrastre */
+  const [cargandoRegistro, setCargandoRegistro] = useState(false);
+  const cargaEnCurso = useRef(false);
   const [idxLead, setIdxLead] = useState(0);
   /* registro cargado + caché de tiras DSP por derivación: cada lead se
      preprocesa una sola vez (recarga o cambio de derivación = instantáneo) */
@@ -286,6 +297,7 @@ export function EcgAnalyzer() {
     registro: RegistroWfdb,
     fuente: string,
     idxSolicitado?: number,
+    previo?: PrevioCarga,
   ) => {
     /* el corpus ZZU pECG y el modelo DL trabajan a 500 Hz: los registros
        a otra frecuencia NO se rechazan — se remuestrean y se les aplica
@@ -306,8 +318,16 @@ export function EcgAnalyzer() {
     const recorte = (s: Float32Array) =>
       s.length > maxN ? s.subarray(0, maxN) : s;
     /* DSP del proyecto: remuestreo a 500 Hz (si hace falta) + cadena
-       F6 (HP 0,5 / notch 50 / LP 40, fase cero) antes de clasificar */
-    const pre = preprocesarParaModelo(recorte(lead.senal), fsOriginal);
+       F6 (HP 0,5 / notch 50 / LP 40, fase cero) antes de clasificar.
+       Con carga por worker ya viene preprocesado: solo se ensambla. */
+    const pre = previo
+      ? {
+          senal: previo.tiras[idx].senal,
+          senalCruda: previo.crudas[idx],
+          fs: FS_MODELO,
+          pasos: previo.pasos,
+        }
+      : preprocesarParaModelo(recorte(lead.senal), fsOriginal);
     const senal = pre.senal;
     const fs = pre.fs;
     const validacion: string[] = [];
@@ -348,18 +368,23 @@ export function EcgAnalyzer() {
     const cache = registroRef.current?.registro === registro
       ? registroRef.current.tiras
       : new Map<number, TiraLead>();
-    const leads: TiraLead[] = registro.leads.map((l, i) => {
-      const enCache = cache.get(i);
-      if (enCache) return enCache;
-      const p = i === idx ? pre : preprocesarParaModelo(recorte(l.senal), fsOriginal);
-      const tira: TiraLead = {
-        nombre: l.nombre || `Canal ${i + 1}`,
-        senal: p.senal,
-        picos: detectarPicos(p.senal, fs),
-      };
-      cache.set(i, tira);
-      return tira;
-    });
+    const leads: TiraLead[] = previo
+      ? previo.tiras
+      : registro.leads.map((l, i) => {
+          const enCache = cache.get(i);
+          if (enCache) return enCache;
+          const p =
+            i === idx
+              ? pre
+              : preprocesarParaModelo(recorte(l.senal), fsOriginal);
+          const tira: TiraLead = {
+            nombre: l.nombre || `Canal ${i + 1}`,
+            senal: p.senal,
+            picos: detectarPicos(p.senal, fs),
+          };
+          cache.set(i, tira);
+          return tira;
+        });
     setEstado({
       senal,
       senalCruda: pre.senalCruda,
@@ -431,7 +456,21 @@ export function EcgAnalyzer() {
     }
   };
 
+  /* ensambla un registro ya cargado (vía worker o síncrono) en el estado */
+  const aplicarRegistroCargado = (
+    registro: RegistroWfdb,
+    fuente: string,
+    previo?: PrevioCarga,
+  ) => {
+    const tiras = new Map<number, TiraLead>();
+    if (previo) previo.tiras.forEach((t, i) => tiras.set(i, t));
+    registroRef.current = { registro, fuente, tiras };
+    setDemoCargado(null);
+    mostrarRegistro(registro, fuente, undefined, previo);
+  };
+
   const leerArchivos = async (archivos: FileList | null) => {
+    if (cargaEnCurso.current) return;
     const lista = Array.from(archivos ?? []);
     const hea = lista.find((f) => /\.hea$/i.test(f.name));
     if (!hea) {
@@ -453,32 +492,52 @@ export function EcgAnalyzer() {
       });
       return;
     }
+    cargaEnCurso.current = true;
+    setCargandoRegistro(true);
     try {
       const textoHeader = await hea.text();
-      /* lectura paralela de todos los .dat del registro */
-      const entradas = await Promise.all(
-        lista
-          .filter((f) => /\.dat$/i.test(f.name))
-          .map(async (f) => [f.name.toLowerCase(), await f.arrayBuffer()] as const),
-      );
-      const buffers = new Map(entradas);
-      /* solo se decodifica la ventana de análisis (10 s + margen): el
-         tiempo de carga no crece con la duración del registro */
-      const registro = leerRegistro(
-        textoHeader,
-        (nombre) => buffers.get(nombre.toLowerCase()),
-        { maxSegundos: MAX_SEG + 2 },
-      );
       const fuente = `Registro WFDB: ${hea.name.replace(/\.hea$/i, "")}`;
-      registroRef.current = { registro, fuente, tiras: new Map() };
-      setDemoCargado(null);
-      mostrarRegistro(registro, fuente);
+      const lector = obtenerLectorWfdb();
+      if (lector) {
+        /* lectura, decodificación y DSP fuera del hilo principal: la UI
+           sigue respondiendo aunque el registro sea enorme */
+        const r = await lector.leer({
+          heaTexto: textoHeader,
+          dats,
+          ventanaSegundos: MAX_SEG,
+          margenSegundos: 2,
+        });
+        aplicarRegistroCargado(r.registro, fuente, {
+          tiras: r.tiras,
+          crudas: r.crudas,
+          pasos: r.pasos,
+        });
+      } else {
+        /* fallback síncrono: el entorno no soporta Workers */
+        const entradas = await Promise.all(
+          dats.map(
+            async (f) =>
+              [f.name.toLowerCase(), await f.arrayBuffer()] as const,
+          ),
+        );
+        const buffers = new Map(entradas);
+        /* solo se decodifica la ventana de análisis (10 s + margen) */
+        const registro = leerRegistro(
+          textoHeader,
+          (nombre) => buffers.get(nombre.toLowerCase()),
+          { maxSegundos: MAX_SEG + 2 },
+        );
+        aplicarRegistroCargado(registro, fuente);
+      }
     } catch (e) {
       setError({
         tipo: "formato",
         titulo: "Archivo WFDB no legible",
         detalle: e instanceof Error ? e.message : String(e),
       });
+    } finally {
+      cargaEnCurso.current = false;
+      setCargandoRegistro(false);
     }
   };
 
@@ -1269,11 +1328,22 @@ export function EcgAnalyzer() {
                     <button
                       type="button"
                       onClick={() => inputArchivoRef.current?.click()}
-                      className="mt-4 flex h-9 items-center gap-1.5 rounded-md bg-neutral-900 px-4 text-[12.5px] font-semibold text-white transition-colors hover:bg-neutral-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sem-senal"
+                      disabled={cargandoRegistro}
+                      className="mt-4 flex h-9 items-center gap-1.5 rounded-md bg-neutral-900 px-4 text-[12.5px] font-semibold text-white transition-colors hover:bg-neutral-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sem-senal disabled:cursor-wait disabled:opacity-60 disabled:hover:bg-neutral-900"
                     >
                       <UploadCloud className="h-4 w-4" aria-hidden="true" />
-                      Seleccionar archivos
+                      {cargandoRegistro
+                        ? "Procesando en segundo plano…"
+                        : "Seleccionar archivos"}
                     </button>
+                    {cargandoRegistro ? (
+                      <p
+                        className="mt-3 text-[11px] font-medium text-brand"
+                        role="status"
+                      >
+                        Leyendo y procesando el registro en segundo plano…
+                      </p>
+                    ) : null}
                     <p className="mt-4 flex flex-wrap items-center justify-center gap-1.5 text-[10.5px] text-neutral-400">
                       <code className="rounded bg-neutral-100 px-1.5 py-0.5 font-mono text-neutral-600">
                         .hea
