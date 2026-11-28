@@ -61,7 +61,7 @@ function parsearLineaRegistro(linea: string): LineaRegistro {
   if (!Number.isFinite(fs) || fs <= 0) {
     error(`Frecuencia de muestreo inválida en el .hea: "${tok[2]}".`);
   }
-  let nMuestras = parseInt(tok[3], 10);
+  let nMuestras: number | null = parseInt(tok[3], 10);
   if (!Number.isFinite(nMuestras) || nMuestras <= 0) nMuestras = null; // ausente → derivar del .dat
   return { nombre: tok[0], nSenales: parseInt(tok[1], 10), fs, nMuestras };
 }
@@ -80,7 +80,7 @@ interface LineaSenal {
   adcRes: number | null;
   adcZero: number | null;
   ganancia: number;
-  base: number | null;
+  base: number;
   unidades: string;
   nombre: string;
 }
@@ -160,10 +160,9 @@ function parsearLineaSenal(linea: string, nombreRegistro: string): LineaSenal {
     else if (pos === 1 && sig.adcZero === null) sig.adcZero = v;
     pos++;
   }
-  if (sig.base === null) sig.base = sig.adcZero !== null ? sig.adcZero : 0;
-
   if (!sig.archivo) sig.archivo = `${nombreRegistro}.dat`;
-  return sig as LineaSenal;
+  /* base ausente → adc_zero → 0 (regla wfdb); LineaSenal.base nunca es null */
+  return { ...sig, base: sig.base ?? sig.adcZero ?? 0 } as LineaSenal;
 }
 
 /* ---------- decodificación por formato (idéntica a wfdb-python) ----------
@@ -244,10 +243,18 @@ function bytesPorCuadro(fmt: string, nSenales: number, mpp: number): number {
 
 /* ---------- API principal ----------
    textoHeader: contenido del .hea
-   obtenerDatos(nombreArchivo) → ArrayBuffer | null                       */
+   obtenerDatos(nombreArchivo) → ArrayBuffer | null
+   opciones.maxSegundos: decodifica solo el prefijo necesario (margen de
+   skew incluido); acelera registros largos, pues el análisis usa una
+   ventana de 10 s. «muestras» sigue informando el total disponible.  */
+export interface OpcionesLectura {
+  maxSegundos?: number;
+}
+
 export function leerRegistro(
   textoHeader: string,
   obtenerDatos: (nombreArchivo: string) => ArrayBuffer | null | undefined,
+  opciones: OpcionesLectura = {},
 ): RegistroWfdb {
   const lineas = textoHeader
     .split(/\r?\n/)
@@ -306,8 +313,16 @@ export function leerRegistro(
     const vista = new DataView(buffer);
     const bytesCuadro = bytesPorCuadro(s0.fmt, g.senales.length, s0.mpp);
     const disponibles = Math.max(0, Math.floor((buffer.byteLength - s0.byteOffset) / bytesCuadro));
-    const nCuadros =
+    const disponiblesDeclaradas =
       rec.nMuestras !== null ? Math.min(rec.nMuestras, disponibles) : disponibles;
+    let nCuadros = disponiblesDeclaradas;
+    if (opciones.maxSegundos !== undefined) {
+      /* prefijo suficiente para la ventana de análisis, más los cuadros
+         que el skew recorta del inicio */
+      const necesarios =
+        Math.ceil(opciones.maxSegundos * rec.fs) + s0.skew * s0.mpp;
+      nCuadros = Math.min(disponiblesDeclaradas, necesarios);
+    }
     if (nCuadros < 2) error(`El archivo ${s0.archivo} parece vacío o truncado.`);
     const stream = decodificar(s0.fmt, vista, s0.byteOffset, nCuadros, g.senales.length);
 
@@ -338,7 +353,9 @@ export function leerRegistro(
         nombre: s.nombre,
         unidades: "mV",
         fs: rec.fs * mpp,
-        muestras: fisica.length,
+        /* total de cuadros disponibles en el .dat (aunque el decode sea
+           un prefijo): los avisos de truncado siguen siendo correctos */
+        muestras: disponiblesDeclaradas,
         senal: fisica,
         ganancia: s.ganancia,
         unidadesOrigen: s.unidades,

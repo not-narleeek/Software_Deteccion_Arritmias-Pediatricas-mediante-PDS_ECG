@@ -20,7 +20,7 @@ import {
   History,
   House,
   Info,
-  Play,
+  Plus,
   Search,
   Trash2,
   UploadCloud,
@@ -39,7 +39,20 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { leerRegistro, elegirLead, type RegistroWfdb } from "@/lib/ecg/wfdb";
-import { preprocesarParaModelo, FS_MODELO } from "@/lib/ecg/dsp";
+import {
+  preprocesarParaModelo,
+  FS_MODELO,
+  MAX_SEG,
+  type EtapaSenal,
+} from "@/lib/ecg/dsp";
+import {
+  analizarEtapas,
+  filasCadenaDsp,
+  type InspectorDerivacion,
+  type MetricasPorEtapa,
+  type EspectrosPorEtapa,
+} from "@/lib/ecg/inspector-core";
+import { obtenerLectorWfdb, type ResultadoLectura } from "@/lib/ecg/lectura-worker";
 import {
   detectarPicos,
   rrDesdePicos,
@@ -70,13 +83,12 @@ import {
   limpiarAnalisis,
   type AnalisisGuardado,
 } from "@/lib/ecg/persistencia";
-import { TiraInteractiva } from "./tira-interactiva";
 import {
   generarReportePdf,
   type MetadatosRegistro,
 } from "@/lib/ecg/reporte-pdf";
 import { DEMOS, generarDemoWfdb, type TipoDemo } from "@/lib/ecg/demos";
-import { EcgCanvas } from "./ecg-canvas";
+import { InspectorCadena } from "./inspector-cadena";
 import { ResultadoPanel } from "./resultado-panel";
 import { PreviaReportePdf } from "./previa-reporte";
 import { TiraRitmo } from "./tira-demo";
@@ -94,13 +106,30 @@ import { TiraRitmo } from "./tira-demo";
    paciente sale del equipo.
    ============================================================ */
 
-const MAX_SEG = 10; // segundos analizados (ventana del proyecto)
-
 /** Tira de una derivación: señal recortada a la ventana analizada. */
 interface TiraLead {
   nombre: string;
   senal: Float32Array;
   picos: number[];
+}
+
+/** Tira con la cadena DSP conservada (Inspector): señales intermedias
+    por etapa, métricas y espectros, y notas del DSP aplicado. Las
+    señales intermedias NO se descartan tras filtrar: quedan en la
+    caché por derivación mientras el registro siga cargado. */
+interface TiraCache extends TiraLead {
+  etapas?: EtapaSenal[];
+  metricas?: MetricasPorEtapa;
+  espectros?: EspectrosPorEtapa;
+  pasos?: string[];
+}
+
+/** Resultado ya preprocesado por el worker: el hilo principal solo
+    ensambla el estado, sin tocar DSP. */
+interface PrevioCarga {
+  tiras: ResultadoLectura["tiras"];
+  crudas: Float32Array[];
+  pasos: string[];
 }
 
 interface EstadoSenal {
@@ -115,10 +144,15 @@ interface EstadoSenal {
   registroNombre: string;
   derivacion: string;
   aviso: string;
-  /** Todas las derivaciones del registro (anexo de tiras del PDF). */
+  /** Todas las derivaciones del registro. */
   leads: TiraLead[];
   /** Notas de validación WFDB (longitudes declaradas, nº derivaciones). */
   validacion: string[];
+  /** Inspector de cadena DSP de la derivación analizada (null al
+      reabrir un análisis del historial: no hay registro original). */
+  inspector: InspectorDerivacion | null;
+  /** Ventanas de 10 s que genera el registro decodificado (≥ 1). */
+  nVentanas: number;
 }
 
 /** Estados de error dedicados, con causa explícita para el usuario. */
@@ -128,7 +162,29 @@ interface ErrorCarga {
   detalle: string;
 }
 
-type Vista = "registros" | "senal" | "reporte";
+type Paso = "cargar" | "analizar" | "reporte";
+
+const ORDEN_PASO: Record<Paso, number> = { cargar: 0, analizar: 1, reporte: 2 };
+
+const ETIQUETA_PASO: Record<Paso, string> = {
+  cargar: "Cargar",
+  analizar: "Analizar",
+  reporte: "Reporte",
+};
+
+/** Sesión previa (sessionStorage): edad, caso demo y paso alcanzado. */
+function leerSesion(): {
+  edad?: ClaveEdad;
+  demo?: TipoDemo | null;
+  pasoMaximo?: Paso;
+} | null {
+  try {
+    const crudo = sessionStorage.getItem("flujo-analizador");
+    return crudo ? JSON.parse(crudo) : null;
+  } catch {
+    return null;
+  }
+}
 
 const OPCIONES_EDAD: ClaveEdad[] = [
   "desconocida",
@@ -138,6 +194,17 @@ const OPCIONES_EDAD: ClaveEdad[] = [
   "escolarMayor",
   "adolescente",
 ];
+
+/** Etiquetas compactas para la fila de selección rápida de edad
+    (las completas viven en RANGO_EDAD). */
+const ETIQUETA_EDAD_CORTA: Record<ClaveEdad, string> = {
+  desconocida: "No indicada",
+  lactante: "Lactante (<1 año)",
+  preescolar: "1 a 3 años",
+  escolarMenor: "4 a 8 años",
+  escolarMayor: "9 a 12 años",
+  adolescente: "Más de 12 años",
+};
 
 /* colores del sello por clase (tokens semánticos: verde/ámbar/rojo/violeta) */
 const SELLO: Record<string, string> = {
@@ -196,6 +263,101 @@ function TiraRR({ rr }: { rr: number[] }) {
   );
 }
 
+/* ---------- stepper del flujo: única navegación de pasos ---------- */
+/* Estados: hecho (check, clicable → revisión), activo (píldora, con
+   porcentaje durante el análisis) y pendiente (bloqueado, con tooltip).
+   Los conectores se rellenan al avanzar y con el progreso del análisis. */
+function StepperFlujo({
+  paso,
+  pasoMaximo,
+  pctAnalisis,
+  onIr,
+}: {
+  paso: Paso;
+  pasoMaximo: Paso;
+  pctAnalisis: number | null;
+  onIr: (p: Paso) => void;
+}) {
+  const pasos: { id: Paso; icon: typeof House }[] = [
+    { id: "cargar", icon: UploadCloud },
+    { id: "analizar", icon: Activity },
+    { id: "reporte", icon: FileText },
+  ];
+  const idxActual = ORDEN_PASO[paso];
+  const idxMaximo = ORDEN_PASO[pasoMaximo];
+  return (
+    <nav
+      className="flex items-center"
+      aria-label="Flujo de análisis: Cargar, Analizar, Reporte"
+    >
+      {pasos.map((p, i) => {
+        const idx = ORDEN_PASO[p.id];
+        const activo = idx === idxActual;
+        const bloqueado = idx > idxMaximo;
+        const hecho = !activo && idx <= idxMaximo;
+        const tooltip = bloqueado
+          ? p.id === "analizar"
+            ? "Cargue y valide un registro para habilitar el análisis"
+            : "Complete el análisis para habilitar el reporte"
+          : undefined;
+        /* conector hacia el paso siguiente: relleno según avance y,
+           durante el análisis, según el porcentaje de etapas */
+        const relleno =
+          i < pasos.length - 1 && ORDEN_PASO[pasos[i + 1].id] === 2
+            ? idxMaximo === 2
+              ? 100
+              : paso === "analizar" && pctAnalisis != null
+                ? pctAnalisis
+                : 0
+            : idxMaximo > idx
+              ? 100
+              : 0;
+        return (
+          <span key={p.id} className="flex items-center">
+            {i > 0 ? (
+              <span
+                className="relative mx-1.5 h-0.5 w-5 overflow-hidden rounded-full bg-neutral-200 sm:w-8"
+                aria-hidden="true"
+              >
+                <span
+                  className="absolute inset-y-0 left-0 bg-sem-normal transition-[width] duration-300"
+                  style={{ width: `${relleno}%` }}
+                />
+              </span>
+            ) : null}
+            <button
+              type="button"
+              aria-current={activo ? "step" : undefined}
+              aria-disabled={bloqueado || undefined}
+              title={tooltip}
+              onClick={() => {
+                if (!bloqueado) onIr(p.id);
+              }}
+              className={`flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-sem-senal ${
+                activo
+                  ? "bg-brand text-white"
+                  : hecho
+                    ? "text-sem-normal hover:bg-sem-normal-suave"
+                    : "cursor-not-allowed text-neutral-400 opacity-40"
+              }`}
+            >
+              {hecho ? (
+                <Check className="h-3 w-3" strokeWidth={3} aria-hidden="true" />
+              ) : (
+                <p.icon className="h-3 w-3" aria-hidden="true" />
+              )}
+              <span className="hidden sm:inline">
+                {ETIQUETA_PASO[p.id]}
+                {activo && pctAnalisis != null ? ` · ${pctAnalisis} %` : ""}
+              </span>
+            </button>
+          </span>
+        );
+      })}
+    </nav>
+  );
+}
+
 export function EcgAnalyzer() {
   const [estado, setEstado] = useState<EstadoSenal | null>(null);
   const [edad, setEdad] = useState<ClaveEdad>("desconocida");
@@ -208,7 +370,22 @@ export function EcgAnalyzer() {
   const [guardados, setGuardados] = useState<AnalisisGuardado[]>([]);
   const [copiado, setCopiado] = useState(false);
   const [arrastrando, setArrastrando] = useState(false);
-  const [vista, setVista] = useState<Vista>("registros");
+  /* flujo de un solo camino: Cargar → Analizar → Reporte. El stepper
+     superior es la única navegación de pasos; el sidebar queda con la
+     búsqueda, el historial y el contexto del paciente */
+  const [paso, setPaso] = useState<Paso>("cargar");
+  /* paso más avanzado alcanzado: define los pasos completados (revisables
+     con un clic), los pendientes (bloqueados) y el modo revisión */
+  const [pasoMaximo, setPasoMaximo] = useState<Paso>("cargar");
+  const [historialAbierto, setHistorialAbierto] = useState(false);
+  /* anuncios de transición del flujo para lectores de pantalla */
+  const [anuncio, setAnuncio] = useState("");
+  /* banner informativo tras restaurar la sesión (refresh) */
+  const [avisoSesion, setAvisoSesion] = useState<string | null>(null);
+  /* confirmación contextual de la acción global «Nuevo análisis» */
+  const [confirmarNuevo, setConfirmarNuevo] = useState<
+    null | "ejecucion" | "completado"
+  >(null);
   const [consulta, setConsulta] = useState("");
 
   /* UX: avisos no bloqueantes (toast), progreso por etapas del análisis,
@@ -218,9 +395,27 @@ export function EcgAnalyzer() {
   const [demoCargado, setDemoCargado] = useState<TipoDemo | null>(null);
   const [demosAbierto, setDemosAbierto] = useState(false);
   const [acercaAbierto, setAcercaAbierto] = useState(false);
+  /* carga de un registro propio en curso (worker): bloquea re-entradas
+     y avisa en la zona de arrastre */
+  const [cargandoRegistro, setCargandoRegistro] = useState(false);
+  const cargaEnCurso = useRef(false);
   const [idxLead, setIdxLead] = useState(0);
-  const registroRef = useRef<{ registro: RegistroWfdb; fuente: string } | null>(null);
+  /* registro cargado + caché de tiras DSP por derivación: cada lead se
+     preprocesa una sola vez (recarga o cambio de derivación = instantáneo) */
+  const registroRef = useRef<{
+    registro: RegistroWfdb;
+    fuente: string;
+    tiras: Map<number, TiraCache>;
+  } | null>(null);
   const toastTimer = useRef<number | null>(null);
+  /* sesión previa leída una sola vez, antes de que el efecto de
+     persistencia pueda sobrescribirla en el primer montaje */
+  const sesionPrevia = useRef(leerSesion());
+  /* el guardado se activa solo después de la restauración inicial */
+  const restaurado = useRef(false);
+  /* bandera del guard Cargar → Analizar: dispara el análisis en cuanto
+     el registro validado aterriza en el estado */
+  const autoAnalizar = useRef(false);
 
   const mostrarToast = (texto: string) => {
     setToast(texto);
@@ -263,15 +458,13 @@ export function EcgAnalyzer() {
   const busquedaRef = useRef<HTMLInputElement | null>(null);
   const ventanaRef = useRef<HTMLDivElement | null>(null);
 
-  /* ---------- vista efectiva según el estado disponible ---------- */
-  const vistaEfectiva: Vista =
-    vista === "reporte" && resultado
-      ? "reporte"
-      : vista === "reporte" && estado
-        ? "senal"
-        : vista === "senal" && estado
-          ? "senal"
-          : "registros";
+  /* ---------- derivados del flujo ---------- */
+  /* modo revisión: se mira un paso completado habiendo avanzado más lejos */
+  const enRevision =
+    paso !== pasoMaximo && ORDEN_PASO[pasoMaximo] > ORDEN_PASO[paso];
+  /* sin picos R no hay análisis ni reporte: el paso Analizar muestra
+     una tarjeta dedicada con «Reintentar» */
+  const sinPicos = !!estado && estado.picos.length < 2;
 
   const duracion = estado ? estado.senal.length / estado.fs : 0;
 
@@ -280,6 +473,7 @@ export function EcgAnalyzer() {
     registro: RegistroWfdb,
     fuente: string,
     idxSolicitado?: number,
+    previo?: PrevioCarga,
   ) => {
     /* el corpus ZZU pECG y el modelo DL trabajan a 500 Hz: los registros
        a otra frecuencia NO se rechazan — se remuestrean y se les aplica
@@ -300,15 +494,37 @@ export function EcgAnalyzer() {
     const recorte = (s: Float32Array) =>
       s.length > maxN ? s.subarray(0, maxN) : s;
     /* DSP del proyecto: remuestreo a 500 Hz (si hace falta) + cadena
-       F6 (HP 0,5 / notch 50 / LP 40, fase cero) antes de clasificar */
-    const pre = preprocesarParaModelo(recorte(lead.senal), fsOriginal);
+       F6 (HP 0,5 / notch 50 / LP 40, fase cero) antes de clasificar,
+       conservando las señales intermedias por derivación (Inspector).
+       Con carga por worker ya viene preprocesado; sin previo se
+       reutiliza la caché por derivación y solo la derivación activa
+       se recalcula (el DSP no se repite). */
+    const cache = registroRef.current?.registro === registro
+      ? registroRef.current.tiras
+      : new Map<number, TiraCache>();
+    const enCache = cache.get(idx);
+    const pre = previo
+      ? {
+          senal: previo.tiras[idx].senal,
+          senalCruda: previo.crudas[idx],
+          fs: FS_MODELO,
+          pasos: previo.pasos,
+          etapas: previo.tiras[idx].etapas,
+        }
+      : enCache?.etapas
+        ? {
+            senal: enCache.senal,
+            senalCruda: enCache.etapas[0].senal,
+            fs: FS_MODELO,
+            pasos: enCache.pasos ?? [],
+            etapas: enCache.etapas,
+          }
+        : preprocesarParaModelo(recorte(lead.senal), fsOriginal);
     const senal = pre.senal;
     const fs = pre.fs;
     const validacion: string[] = [];
     let aviso = "";
-    if (lead.senal.length > maxN) {
-      aviso = "Se analizó solo el primer tramo de 10 segundos.";
-    } else if (lead.senal.length < maxN) {
+    if (lead.senal.length < maxN) {
       aviso = "Registro más corto que 10 s: revise el resultado con cautela.";
     }
     /* coherencia entre lo declarado en el .hea y las muestras del .dat */
@@ -317,11 +533,6 @@ export function EcgAnalyzer() {
         registro.nMuestras > lead.muestras
           ? `El .dat tiene menos muestras que las declaradas (${lead.muestras} de ${registro.nMuestras}): el registro puede estar truncado.`
           : `El .dat tiene más muestras que las declaradas (${lead.muestras} de ${registro.nMuestras}): se analizó lo declarado.`,
-      );
-    }
-    if (Math.abs(fsOriginal - FS_MODELO) > 0.5) {
-      validacion.push(
-        `El registro declara ${fmt(fsOriginal, 1)} Hz; el corpus ZZU pECG y el modelo trabajan a 500 Hz: se remuestreó a 500 Hz antes de clasificar.`,
       );
     }
     validacion.push(...pre.pasos);
@@ -336,16 +547,47 @@ export function EcgAnalyzer() {
     }
     const picos = detectarPicos(senal, fs);
     const rr = rrDesdePicos(picos, fs);
-    /* tiras de todas las derivaciones para el anexo del PDF: mismo
-       remuestreo + cadena DSP que la derivación analizada */
-    const leads: TiraLead[] = registro.leads.map((l, i) => {
-      const p = preprocesarParaModelo(recorte(l.senal), fsOriginal);
-      return {
-        nombre: l.nombre || `Canal ${i + 1}`,
-        senal: p.senal,
-        picos: detectarPicos(p.senal, fs),
+    /* tiras de todas las derivaciones para el Inspector: mismo remuestreo + cadena DSP que la derivación
+       analizada; caché por derivación (con etapas incluidas) para no
+       repetir el DSP en cambios de derivación */
+    const leads: TiraLead[] = previo
+      ? previo.tiras
+      : registro.leads.map((l, i) => {
+          const enCache = cache.get(i);
+          if (enCache) return enCache;
+          const p =
+            i === idx
+              ? pre
+              : preprocesarParaModelo(recorte(l.senal), fsOriginal);
+          const tira: TiraCache = {
+            nombre: l.nombre || `Canal ${i + 1}`,
+            senal: p.senal,
+            picos: detectarPicos(p.senal, fs),
+            etapas: p.etapas,
+            pasos: pre.pasos,
+          };
+          cache.set(i, tira);
+          return tira;
+        });
+    /* Inspector de cadena DSP de la derivación analizada: en el camino
+       por worker las métricas/espectros ya vienen calculados (FFT en
+       el worker); en la vía síncrona se calculan aquí una sola vez y
+       quedan en la caché por derivación. */
+    const tiraActiva = leads[idx] as TiraCache;
+    let inspector: InspectorDerivacion | null = null;
+    if (tiraActiva.etapas) {
+      if (!tiraActiva.metricas || !tiraActiva.espectros) {
+        const calculo = analizarEtapas(tiraActiva.etapas, fs);
+        tiraActiva.metricas = calculo.metricas;
+        tiraActiva.espectros = calculo.espectros;
+      }
+      inspector = {
+        etapas: tiraActiva.etapas,
+        metricas: tiraActiva.metricas,
+        espectros: tiraActiva.espectros,
+        fsOrigen: fsOriginal,
       };
-    });
+    }
     setEstado({
       senal,
       senalCruda: pre.senalCruda,
@@ -358,21 +600,34 @@ export function EcgAnalyzer() {
       aviso,
       leads,
       validacion,
+      inspector,
+      /* ventanas de 10 s del registro decodificado: el lector recorta
+         a la ventana + margen, hoy produce una sola (W1) */
+      nVentanas: Math.max(
+        1,
+        Math.floor(
+          lead.senal.length / Math.max(1, Math.round(MAX_SEG * fsOriginal)),
+        ),
+      ),
     });
     setIdxLead(idx);
     setResultado(null);
     setHashEstado(null);
+    setError(null);
+    /* guard Cargar → Analizar: el registro validado avanza solo al paso
+       de análisis. Un flujo nuevo reinicia el avance (el reporte anterior
+       ya no describe esta señal) */
+    setPaso("analizar");
+    setPasoMaximo("analizar");
+    setHistorialAbierto(false);
     if (picos.length < 2) {
-      setError({
-        tipo: "sin-picos",
-        titulo: "No se detectaron picos R en el tramo",
-        detalle:
-          "La ventana analizada no contiene latidos detectables: el registro puede estar vacío, muy ruidoso o con amplitud demasiado baja. Revise la calidad de la señal o cargue otro registro.",
-      });
+      setAnuncio(
+        "Registro cargado sin picos R detectables: se requiere reintento",
+      );
     } else {
-      setError(null);
+      autoAnalizar.current = true;
+      setAnuncio("Registro validado: análisis automático en curso");
     }
-    setVista("senal");
   };
 
   useEffect(() => {
@@ -382,10 +637,10 @@ export function EcgAnalyzer() {
   }, [estado]);
 
   useEffect(() => {
-    if (vistaEfectiva === "reporte") {
+    if (paso === "reporte") {
       ventanaRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
     }
-  }, [vistaEfectiva]);
+  }, [paso]);
 
   /* atajo ⌘K / Ctrl+K para la búsqueda de la barra superior */
   useEffect(() => {
@@ -399,13 +654,81 @@ export function EcgAnalyzer() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  /* ---------- ruta (#paso) y sesión (sessionStorage) ---------- */
+  /* el hash refleja el paso visible o el historial */
+  useEffect(() => {
+    const destino = historialAbierto ? "#historial" : `#${paso}`;
+    if (window.location.hash !== destino) {
+      window.history.replaceState(null, "", destino);
+    }
+  }, [paso, historialAbierto]);
+
+  /* accesos directos por ruta: un paso no alcanzado redirige a Cargar */
+  useEffect(() => {
+    const aplicarHash = () => {
+      const h = window.location.hash.replace(/^#/, "");
+      if (h === "historial") {
+        setHistorialAbierto(true);
+        return;
+      }
+      if (h === "cargar" || h === "analizar" || h === "reporte") {
+        const destino = h as Paso;
+        if (ORDEN_PASO[destino] > ORDEN_PASO[pasoMaximo]) {
+          window.history.replaceState(null, "", "#cargar");
+          setPaso("cargar");
+          setHistorialAbierto(false);
+          setAnuncio("Acceso directo no disponible: se volvió al paso Cargar");
+          return;
+        }
+        irAPaso(destino);
+      }
+    };
+    aplicarHash();
+    window.addEventListener("hashchange", aplicarHash);
+    return () => window.removeEventListener("hashchange", aplicarHash);
+  }, [pasoMaximo]);
+
+  /* persistencia ligera del flujo: la señal vive solo en memoria; la
+     edad, el paso alcanzado y el caso demo sí se restauran tras refresh */
+  useEffect(() => {
+    if (!restaurado.current) return;
+    try {
+      sessionStorage.setItem(
+        "flujo-analizador",
+        JSON.stringify({ edad, demo: demoCargado, pasoMaximo }),
+      );
+    } catch {
+      /* almacenamiento lleno o bloqueado: el flujo continúa sin restore */
+    }
+  }, [edad, demoCargado, pasoMaximo]);
+
+  /* restauración tras refresh, con banner informativo: un caso demo se
+     regenera y reanaliza; un registro propio no puede recuperarse */
+  useEffect(() => {
+    const s = sesionPrevia.current;
+    if (s) {
+      if (s.edad && s.edad in RANGO_EDAD) setEdad(s.edad);
+      if (s.demo) {
+        setAvisoSesion(
+          "Flujo restaurado tras recargar: se reabrió el caso demo y el análisis se repite automáticamente.",
+        );
+        cargarDemo(s.demo);
+      } else if (s.pasoMaximo && s.pasoMaximo !== "cargar") {
+        setAvisoSesion(
+          `La sesión anterior quedó en «${ETIQUETA_PASO[s.pasoMaximo]}», pero la señal vive solo en memoria: vuelva a cargar el registro.`,
+        );
+      }
+    }
+    restaurado.current = true;
+  }, []);
+
   const cargarDemo = (nombre: TipoDemo) => {
     try {
       const { hea, dat } = generarDemoWfdb(nombre);
       const registro = leerRegistro(hea, () => dat);
       const info = DEMOS.find((d) => d.id === nombre);
       const fuente = `Caso de demostración — ${info ? info.nombre : nombre}`;
-      registroRef.current = { registro, fuente };
+      registroRef.current = { registro, fuente, tiras: new Map() };
       setDemoCargado(nombre);
       mostrarRegistro(registro, fuente);
     } catch (e) {
@@ -417,7 +740,24 @@ export function EcgAnalyzer() {
     }
   };
 
+  /* ensambla un registro ya cargado (vía worker o síncrono) en el estado */
+  const aplicarRegistroCargado = (
+    registro: RegistroWfdb,
+    fuente: string,
+    previo?: PrevioCarga,
+  ) => {
+    const tiras = new Map<number, TiraCache>();
+    if (previo)
+      previo.tiras.forEach((t, i) =>
+        tiras.set(i, { ...t, pasos: previo.pasos }),
+      );
+    registroRef.current = { registro, fuente, tiras };
+    setDemoCargado(null);
+    mostrarRegistro(registro, fuente, undefined, previo);
+  };
+
   const leerArchivos = async (archivos: FileList | null) => {
+    if (cargaEnCurso.current) return;
     const lista = Array.from(archivos ?? []);
     const hea = lista.find((f) => /\.hea$/i.test(f.name));
     if (!hea) {
@@ -439,25 +779,69 @@ export function EcgAnalyzer() {
       });
       return;
     }
+    cargaEnCurso.current = true;
+    setCargandoRegistro(true);
     try {
       const textoHeader = await hea.text();
-      const buffers = new Map<string, ArrayBuffer>();
-      for (const f of lista.filter((f) => /\.dat$/i.test(f.name))) {
-        buffers.set(f.name.toLowerCase(), await f.arrayBuffer());
-      }
-      const registro = leerRegistro(textoHeader, (nombre) =>
-        buffers.get(nombre.toLowerCase()),
-      );
       const fuente = `Registro WFDB: ${hea.name.replace(/\.hea$/i, "")}`;
-      registroRef.current = { registro, fuente };
-      setDemoCargado(null);
-      mostrarRegistro(registro, fuente);
+      const lector = obtenerLectorWfdb();
+      if (lector) {
+        /* lectura, decodificación y DSP fuera del hilo principal: la UI
+           sigue respondiendo aunque el registro sea enorme */
+        let registroNuevo: RegistroWfdb | null = null;
+        const r = await lector.leer(
+          {
+            heaTexto: textoHeader,
+            dats,
+            ventanaSegundos: MAX_SEG,
+            margenSegundos: 2,
+          },
+          (insp) => {
+            /* inspectores de las derivaciones restantes, calculados en
+               segundo plano por el worker: se fusionan en la caché del
+               registro activo; si ya se cargó otro, se descartan */
+            const actual = registroRef.current;
+            if (actual && registroNuevo && actual.registro === registroNuevo) {
+              const tira = actual.tiras.get(insp.idx);
+              if (tira) {
+                tira.metricas = insp.metricas;
+                tira.espectros = insp.espectros;
+              }
+            }
+          },
+        );
+        registroNuevo = r.registro;
+        aplicarRegistroCargado(r.registro, fuente, {
+          tiras: r.tiras,
+          crudas: r.crudas,
+          pasos: r.pasos,
+        });
+      } else {
+        /* fallback síncrono: el entorno no soporta Workers */
+        const entradas = await Promise.all(
+          dats.map(
+            async (f) =>
+              [f.name.toLowerCase(), await f.arrayBuffer()] as const,
+          ),
+        );
+        const buffers = new Map(entradas);
+        /* solo se decodifica la ventana de análisis (10 s + margen) */
+        const registro = leerRegistro(
+          textoHeader,
+          (nombre) => buffers.get(nombre.toLowerCase()),
+          { maxSegundos: MAX_SEG + 2 },
+        );
+        aplicarRegistroCargado(registro, fuente);
+      }
     } catch (e) {
       setError({
         tipo: "formato",
         titulo: "Archivo WFDB no legible",
         detalle: e instanceof Error ? e.message : String(e),
       });
+    } finally {
+      cargaEnCurso.current = false;
+      setCargandoRegistro(false);
     }
   };
 
@@ -470,7 +854,11 @@ export function EcgAnalyzer() {
     setProgreso(null);
     setDemoCargado(null);
     registroRef.current = null;
-    setVista("registros");
+    autoAnalizar.current = false;
+    setPaso("cargar");
+    setPasoMaximo("cargar");
+    setHistorialAbierto(false);
+    setAnuncio("Flujo reiniciado: cargue un registro");
     if (inputArchivoRef.current) inputArchivoRef.current.value = "";
   };
 
@@ -499,6 +887,14 @@ export function EcgAnalyzer() {
   };
 
   const computar = () => (estado ? computarSobre(estado, edad) : null);
+
+  /* cambio de edad: los rangos FC del clasificador dependen de ella,
+     así que un análisis ya confirmado se recalcula al instante con
+     los nuevos rangos (antes quedaba congelado con la edad vieja) */
+  const cambiarEdad = (v: ClaveEdad) => {
+    setEdad(v);
+    if (estado && resultado) setResultado(computarSobre(estado, v));
+  };
 
   /* medidas en línea de la vista Señal: disponibles antes de clasificar */
   const medidasAhora = useMemo(
@@ -536,10 +932,19 @@ export function EcgAnalyzer() {
     "Clasificando ritmo…",
   ];
 
-  /* análisis con progreso por etapas visible: el cómputo es rápido,
-     pero el usuario ve qué ocurre (y el botón queda bloqueado) */
-  const analizar = () => {
-    if (!estado || progreso) return;
+  /* porcentaje del análisis por etapas: píldora del stepper y conector */
+  const pctAnalisis = progreso
+    ? Math.round(
+        ((ETAPAS_ANALISIS.indexOf(progreso) + 1) / ETAPAS_ANALISIS.length) *
+          100,
+      )
+    : null;
+
+  /* análisis con progreso por etapas visible; el paso al Reporte es
+     manual, con el botón «Continuar al reporte» */
+  const analizar = (objetivo?: EstadoSenal) => {
+    const est = objetivo ?? estado;
+    if (!est || progreso || est.picos.length < 2) return;
     setProgreso(ETAPAS_ANALISIS[0]);
     let etapa = 0;
     const avanzar = () => {
@@ -549,42 +954,58 @@ export function EcgAnalyzer() {
         window.setTimeout(avanzar, 220);
         return;
       }
-      const r = computar();
+      const r = computarSobre(est, edad);
       setProgreso(null);
       if (!r) return;
       setResultado(r);
-      /* persiste el análisis en el navegador (IndexedDB) para la
-         sección «Registros» y la comparación entre sesiones */
-      if (estado.picos.length >= 2) {
-        void (async () => {
-          const hash =
-            hashEstado ??
-            (await calcularHashTramo(estado.senal, estado.fs, estado.derivacion));
-          await guardarAnalisis({
-            creadoIso: new Date().toISOString(),
-            hash,
-            registroNombre: estado.registroNombre,
-            derivacion: estado.derivacion,
-            fs: estado.fs,
-            duracionS:
-              Math.round((estado.senal.length / estado.fs) * 100) / 100,
-            nPicos: estado.picos.length,
-            nRR: estado.rr.length,
-            nDerivaciones: estado.leads.length,
-            fuente: estado.fuente,
-            edadClave: edad,
-            clase: r.res.clase,
-            probs: r.res.probs,
-            margen: r.res.margen,
-            senal: estado.senal,
-            picos: estado.picos,
-          });
-          refrescarGuardados();
-        })();
-      }
+      /* persiste el análisis en el navegador (IndexedDB) para el
+         historial y la comparación entre sesiones */
+      void (async () => {
+        const hash =
+          hashEstado ??
+          (await calcularHashTramo(est.senal, est.fs, est.derivacion));
+        await guardarAnalisis({
+          creadoIso: new Date().toISOString(),
+          hash,
+          registroNombre: est.registroNombre,
+          derivacion: est.derivacion,
+          fs: est.fs,
+          duracionS: Math.round((est.senal.length / est.fs) * 100) / 100,
+          nPicos: est.picos.length,
+          nRR: est.rr.length,
+          nDerivaciones: est.leads.length,
+          fuente: est.fuente,
+          edadClave: edad,
+          clase: r.res.clase,
+          probs: r.res.probs,
+          margen: r.res.margen,
+          senal: est.senal,
+          picos: est.picos,
+        });
+        refrescarGuardados();
+      })();
+      /* el usuario decide cuándo avanzar: el paso Analizar muestra
+         el botón «Continuar al reporte» */
     };
     window.setTimeout(avanzar, 220);
   };
+
+  /* avance manual Analizar → Reporte (botón del paso Analizar) */
+  const continuarAlReporte = () => {
+    if (!resultado) return;
+    setPaso("reporte");
+    setPasoMaximo("reporte");
+    setAnuncio("Análisis completado: reporte disponible");
+  };
+
+  /* guard Cargar → Analizar: la bandera la fija mostrarRegistro al
+     validar; este efecto dispara el análisis cuando el estado aterriza */
+  useEffect(() => {
+    if (autoAnalizar.current && estado && !sinPicos && !progreso) {
+      autoAnalizar.current = false;
+      analizar(estado);
+    }
+  }, [estado]);
 
   const reabrirGuardado = (a: AnalisisGuardado) => {
     const rr = rrDesdePicos(a.picos, a.fs);
@@ -600,6 +1021,9 @@ export function EcgAnalyzer() {
       aviso: "Análisis guardado reabierto del historial local.",
       leads: [{ nombre: a.derivacion, senal: a.senal, picos: a.picos }],
       validacion: [],
+      /* sin registro original no hay cadena que inspeccionar */
+      inspector: null,
+      nVentanas: 1,
     };
     setEdad(a.edadClave);
     setEstado(e);
@@ -608,9 +1032,10 @@ export function EcgAnalyzer() {
     setDemoCargado(null);
     registroRef.current = null;
     setError(null);
-    setVista("senal");
-    /* el aviso de reapertura va a un toast, no interpone una barra */
-    mostrarToast("Análisis reabierto del historial local.");
+    setPaso("reporte");
+    setPasoMaximo("reporte");
+    setHistorialAbierto(false);
+    setAnuncio("Análisis reabierto del historial: vista de reporte");
   };
 
   const [generandoPdf, setGenerandoPdf] = useState(false);
@@ -631,6 +1056,21 @@ export function EcgAnalyzer() {
     [estado],
   );
 
+  /* fila «Cadena DSP aplicada» del PDF: etapa, parámetros y efecto
+     medido por etapa de la cadena de la derivación analizada */
+  const cadenaDspPdf = useMemo(
+    () =>
+      estado
+        ? filasCadenaDsp(estado.inspector, {
+            nPicos: estado.picos.length,
+            rrMedioMs: estado.rr.length
+              ? estado.rr.reduce((a, b) => a + b, 0) / estado.rr.length
+              : null,
+          })
+        : null,
+    [estado],
+  );
+
   const descargarReporteDe = async (r: {
     res: ResultadoClasificacion;
     ctx: ContextoClasificacion;
@@ -648,7 +1088,7 @@ export function EcgAnalyzer() {
         senal: estado.senal,
         picos: estado.picos,
         hashTramo: hashEstado ?? undefined,
-        senalPorLead: estado.leads,
+        cadenaDsp: cadenaDspPdf ?? undefined,
         fechaStr: new Date().toLocaleString("es-CL"),
       });
     } catch (e) {
@@ -716,70 +1156,60 @@ export function EcgAnalyzer() {
   };
 
   const irAReporte = () => {
-    /* sin picos R no hay reporte: el estado de error lo explica */
+    /* sin picos R no hay reporte: la tarjeta del paso Analizar lo explica */
     if (!estado || estado.picos.length < 2) return;
     if (!resultado) {
       const r = computar();
       if (!r) return;
       setResultado(r);
     }
-    setVista("reporte");
+    setPaso("reporte");
+    setHistorialAbierto(false);
+    setAnuncio("Vista de reporte");
   };
 
-  /* ---------- elementos de la barra lateral ---------- */
-  const navegacion: {
-    id: Vista;
-    label: string;
-    icon: typeof House;
-    deshabilitado: boolean;
-  }[] = [
-    { id: "registros", label: "Registros", icon: House, deshabilitado: false },
-    {
-      id: "senal",
-      label: estado ? estado.derivacion : "Derivación II",
-      icon: Activity,
-      deshabilitado: !estado,
-    },
-    {
-      id: "reporte",
-      label: "Reporte",
-      icon: FileText,
-      deshabilitado: !estado || estado.picos.length < 2,
-    },
-  ];
-
-  const itemNav = (
-    item: (typeof navegacion)[number],
-    compacto: boolean,
-  ) => {
-    const activo = vistaEfectiva === item.id;
-    return (
-      <button
-        key={item.id}
-        type="button"
-        disabled={item.deshabilitado}
-        aria-current={activo ? "page" : undefined}
-        onClick={() => {
-          if (item.id === "reporte") {
-            irAReporte(); // calcula el resultado si falta antes de entrar
-          } else {
-            setVista(item.id);
-          }
-        }}
-        className={`flex ${compacto ? "flex-1" : "w-full"} items-center gap-2 rounded-md px-2 py-1.5 text-[11px] transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
-          activo
-            ? "bg-brand/10 font-semibold text-brand"
-            : "font-medium text-neutral-500 hover:bg-neutral-50 hover:text-neutral-800 disabled:hover:bg-transparent"
-        }`}
-      >
-        <item.icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-        <span className="truncate">{item.label}</span>
-      </button>
+  /* ---------- navegación del flujo ---------- */
+  /* clic en un paso completado = modo revisión: nada se descarta */
+  const irAPaso = (destino: Paso) => {
+    if (ORDEN_PASO[destino] > ORDEN_PASO[pasoMaximo]) return;
+    setHistorialAbierto(false);
+    if (destino === paso) return;
+    if (destino === "reporte") {
+      irAReporte();
+      return;
+    }
+    setPaso(destino);
+    setAnuncio(
+      destino === pasoMaximo
+        ? `Paso ${ETIQUETA_PASO[destino]}`
+        : `Vista de revisión: paso ${ETIQUETA_PASO[destino]}`,
     );
   };
 
+  /* acción global «Nuevo análisis»: confirmación según el contexto */
+  const solicitarNuevoAnalisis = () => {
+    if (progreso) {
+      setConfirmarNuevo("ejecucion");
+      return;
+    }
+    if (estado || resultado) {
+      setConfirmarNuevo("completado");
+      return;
+    }
+    limpiar();
+  };
+
+  /* Reintentar tras un registro sin picos R: repite la detección sobre
+     el mismo registro cargado */
+  const reintentarDeteccion = () => {
+    const r = registroRef.current;
+    if (!r) return;
+    autoAnalizar.current = false;
+    mostrarRegistro(r.registro, r.fuente, idxLead);
+  };
+
   const selectorEdad = (id: string) => (
-    <Select value={edad} onValueChange={(v) => setEdad(v as ClaveEdad)}>
+    <Select value={edad} onValueChange={(v) => cambiarEdad(v as ClaveEdad)}>
       <SelectTrigger id={id} aria-label="Edad del paciente" className="h-7 w-full gap-1 text-[11px]">
         <SelectValue />
       </SelectTrigger>
@@ -856,61 +1286,14 @@ export function EcgAnalyzer() {
             </div>
           </div>
           <span className="hidden h-4 w-px bg-neutral-200 lg:block" aria-hidden="true" />
-          {/* indicador de flujo: Cargar → Analizar → Reporte */}
-          <nav
-            className="hidden items-center gap-1 lg:flex"
-            aria-label="Flujo de análisis"
-          >
-            {(
-              [
-                { id: 1, label: "Cargar", icon: UploadCloud },
-                { id: 2, label: "Analizar", icon: Activity },
-                { id: 3, label: "Reporte", icon: FileText },
-              ] as const
-            ).map((paso, i) => {
-              const actual =
-                (paso.id === 1 && vistaEfectiva === "registros") ||
-                (paso.id === 2 && vistaEfectiva === "senal") ||
-                (paso.id === 3 && vistaEfectiva === "reporte");
-              const hecho =
-                paso.id === 1 ? !!estado : paso.id === 2 ? !!resultado : false;
-              const alcanzable =
-                paso.id === 1 ||
-                (paso.id === 2 && !!estado) ||
-                (paso.id === 3 && !!estado && estado.picos.length >= 2);
-              return (
-                <span key={paso.id} className="flex items-center gap-1">
-                  {i > 0 ? (
-                    <span className="mx-1 h-px w-4 bg-neutral-200" aria-hidden="true" />
-                  ) : null}
-                  <button
-                    type="button"
-                    disabled={!alcanzable || actual}
-                    aria-current={actual ? "step" : undefined}
-                    onClick={() => {
-                      if (paso.id === 1) setVista("registros");
-                      else if (paso.id === 2) setVista("senal");
-                      else irAReporte();
-                    }}
-                    className={`flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
-                      actual
-                        ? "bg-brand text-white"
-                        : hecho
-                          ? "text-sem-normal hover:bg-sem-normal-suave"
-                          : "text-neutral-400 hover:bg-neutral-100"
-                    }`}
-                  >
-                    {hecho && !actual ? (
-                      <Check className="h-3 w-3" strokeWidth={3} aria-hidden="true" />
-                    ) : (
-                      <paso.icon className="h-3 w-3" aria-hidden="true" />
-                    )}
-                    {paso.label}
-                  </button>
-                </span>
-              );
-            })}
-          </nav>
+          {/* stepper del flujo: única navegación de pasos, en todos los
+              tamaños (los ítems de flujo salieron del sidebar) */}
+          <StepperFlujo
+            paso={paso}
+            pasoMaximo={pasoMaximo}
+            pctAnalisis={pctAnalisis}
+            onIr={irAPaso}
+          />
           {/* píldora de modo: continuidad del origen en señal y reporte */}
           {estado ? (
             demoCargado ? (
@@ -929,6 +1312,15 @@ export function EcgAnalyzer() {
             )
           ) : null}
           <span className="ml-auto flex shrink-0 items-center gap-2">
+            {/* acción global del flujo: reiniciar con confirmación contextual */}
+            <button
+              type="button"
+              onClick={solicitarNuevoAnalisis}
+              className="flex h-7 items-center gap-1.5 rounded-md border border-neutral-200 bg-white px-2 text-[10.5px] font-medium text-neutral-600 transition-colors hover:bg-neutral-50 focus-visible:outline-2 focus-visible:outline-sem-senal"
+            >
+              <Plus className="h-3 w-3" aria-hidden="true" />
+              <span className="hidden sm:inline">Nuevo análisis</span>
+            </button>
             {/* metadatos reales del registro: clickeable solo con registro cargado */}
             {estado ? (
               <Popover>
@@ -1113,6 +1505,50 @@ export function EcgAnalyzer() {
                 </div>
               </DialogContent>
             </Dialog>
+
+            {/* confirmación contextual de «Nuevo análisis» */}
+            <Dialog
+              open={confirmarNuevo !== null}
+              onOpenChange={(v) => {
+                if (!v) setConfirmarNuevo(null);
+              }}
+            >
+              <DialogContent className="max-w-[400px] gap-0 overflow-hidden p-0">
+                <div className="border-b border-neutral-100 px-5 pb-3 pt-4">
+                  <DialogTitle className="text-[15px] font-semibold tracking-tight text-neutral-900">
+                    {confirmarNuevo === "ejecucion"
+                      ? "¿Cancelar el análisis en curso?"
+                      : "¿Comenzar un nuevo análisis?"}
+                  </DialogTitle>
+                  <DialogDescription className="mt-0.5 text-[11.5px] leading-snug text-neutral-500">
+                    {confirmarNuevo === "ejecucion"
+                      ? "Hay un análisis ejecutándose en este momento: si continúa, se descartará el progreso actual."
+                      : "El análisis actual quedará guardado en el historial de este navegador y podrá reabrirlo desde «Registros»."}
+                  </DialogDescription>
+                </div>
+                <div className="flex justify-end gap-2 px-5 py-3">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmarNuevo(null)}
+                    className="flex h-8 items-center rounded-md border border-neutral-200 bg-white px-3 text-[11.5px] font-medium text-neutral-700 transition-colors hover:bg-neutral-50"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmarNuevo(null);
+                      limpiar();
+                    }}
+                    className="flex h-8 items-center rounded-md bg-neutral-900 px-3 text-[11.5px] font-medium text-white transition-colors hover:bg-neutral-700"
+                  >
+                    {confirmarNuevo === "ejecucion"
+                      ? "Cancelar y reiniciar"
+                      : "Nuevo análisis"}
+                  </button>
+                </div>
+              </DialogContent>
+            </Dialog>
           </span>
         </div>
 
@@ -1121,37 +1557,42 @@ export function EcgAnalyzer() {
           <aside className="hidden w-[178px] shrink-0 flex-col border-r border-neutral-100 bg-white p-2.5 md:flex">
             {campoBusqueda(busquedaRef, true)}
             <p className="mt-4 px-1 text-[8.5px] font-semibold uppercase tracking-[0.16em] text-neutral-400">
-              Estudio
-            </p>
-            <nav
-              className="mt-1.5 flex flex-col gap-0.5"
-              aria-label="Vistas del analizador"
-            >
-              {navegacion.map((item) => itemNav(item, false))}
-            </nav>
-            <p className="mt-5 px-1 text-[8.5px] font-semibold uppercase tracking-[0.16em] text-neutral-400">
               Paciente
             </p>
             <div className="mt-1.5">{selectorEdad("edad-sidebar")}</div>
             <p className="mt-1.5 px-1 text-[9px] leading-snug text-neutral-400">
-              La edad ajusta los rangos de FC normales en pediatría al clasificar.
+              La edad ajusta los rangos de FC normales al clasificar.
             </p>
-            <div className="mt-auto">
-              <div className="flex items-center gap-1.5 rounded-md bg-neutral-50 px-2 py-1.5 text-[9px] font-medium text-neutral-400">
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" aria-hidden="true" />
-                Procesamiento 100 % local
-              </div>
-            </div>
+            <p className="mt-5 px-1 text-[8.5px] font-semibold uppercase tracking-[0.16em] text-neutral-400">
+              Historial
+            </p>
+            <button
+              type="button"
+              aria-expanded={historialAbierto}
+              onClick={() => {
+                const abierto = !historialAbierto;
+                setHistorialAbierto(abierto);
+                setAnuncio(
+                  abierto
+                    ? "Historial de análisis guardados"
+                    : `Paso ${ETIQUETA_PASO[paso]}`,
+                );
+              }}
+              className={`mt-1.5 flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-[11px] transition-colors focus-visible:outline-2 focus-visible:outline-sem-senal ${
+                historialAbierto
+                  ? "bg-brand/10 font-semibold text-brand"
+                  : "font-medium text-neutral-500 hover:bg-neutral-50 hover:text-neutral-800"
+              }`}
+            >
+              <History className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">Registros</span>
+              {guardados.length ? (
+                <span className="ml-auto rounded bg-neutral-100 px-1.5 font-mono text-[9px] font-medium text-neutral-500">
+                  {guardados.length}
+                </span>
+              ) : null}
+            </button>
           </aside>
-
-          {/* pestañas (móvil) */}
-          <div
-            className="flex items-center gap-1 border-b border-neutral-100 bg-white px-2 py-1.5 md:hidden"
-            role="tablist"
-            aria-label="Vistas del analizador"
-          >
-            {navegacion.map((item) => itemNav(item, true))}
-          </div>
 
           {/* área principal */}
           <div className="ecg-scroll relative h-full min-h-0 min-w-0 flex-1 overflow-y-auto bg-[#F7F8FB] bg-dots-dark">
@@ -1197,10 +1638,52 @@ export function EcgAnalyzer() {
               </div>
             ) : null}
 
+            {/* banda de modo revisión: un paso completado visto desde atrás
+                (nada se descarta; se puede volver al reporte cuando sea) */}
+            {!error && enRevision && !historialAbierto ? (
+              <div
+                className="flex items-center gap-2 border-b border-sem-senal/30 bg-sem-senal/10 px-3 py-1.5 text-[10.5px] text-neutral-600 sm:px-4"
+                role="note"
+              >
+                <History className="h-3.5 w-3.5 shrink-0 text-sem-senal" aria-hidden="true" />
+                Vista de revisión — el análisis no se descarta.
+                <button
+                  type="button"
+                  onClick={irAReporte}
+                  className="ml-auto shrink-0 rounded-md border border-sem-senal/40 bg-white px-2 py-0.5 text-[10.5px] font-semibold text-neutral-700 transition-colors hover:bg-neutral-50 focus-visible:outline-2 focus-visible:outline-sem-senal"
+                >
+                  Volver al Reporte
+                </button>
+              </div>
+            ) : null}
+
+            {/* banner informativo tras restaurar la sesión (refresh) */}
+            {avisoSesion ? (
+              <div
+                className="flex items-center gap-2 border-b border-neutral-100 bg-white px-3 py-1.5 text-[10.5px] text-neutral-600 sm:px-4"
+                role="status"
+              >
+                <Info className="h-3.5 w-3.5 shrink-0 text-brand" aria-hidden="true" />
+                <span className="min-w-0 flex-1">{avisoSesion}</span>
+                <button
+                  type="button"
+                  onClick={() => setAvisoSesion(null)}
+                  aria-label="Cerrar aviso de sesión"
+                  className="shrink-0 rounded p-0.5 text-neutral-400 transition-colors hover:bg-neutral-100 hover:text-neutral-700"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </div>
+            ) : null}
+
             {/* ======== vista Registros: carga de la señal ======== */}
-            {!error && vistaEfectiva === "registros" ? (
+            {!error && (paso === "cargar" || historialAbierto) ? (
               <div className="flex flex-col px-3 pt-4 pb-8 sm:px-6 sm:pt-6 lg:px-10">
                 <div className="mx-auto w-full max-w-[1180px]">
+                  {/* el historial abierto (sidebar → «Registros») toma el
+                      área principal: la carga se oculta sin perder estado */}
+                  {!historialAbierto ? (
+                  <>
                   {/* ===== zona de carga real: héroe de ancho completo ===== */}
                   <div
                     role="button"
@@ -1245,14 +1728,69 @@ export function EcgAnalyzer() {
                       Arrastre los archivos WFDB aquí o selecciónelos desde su
                       equipo. El análisis ocurre íntegramente en este navegador.
                     </p>
+                    {/* edad integrada al paso de carga: los rangos de FC con
+                        que se clasifica se fijan aquí, junto a los archivos,
+                        no en un control aparte de la barra lateral */}
+                    <div className="mt-4 w-full max-w-[560px]">
+                      <p className="text-[9.5px] font-semibold uppercase tracking-[0.14em] text-neutral-400">
+                        Edad del paciente
+                      </p>
+                      <div
+                        className="mt-1.5 flex flex-wrap items-center justify-center gap-1.5"
+                        role="group"
+                        aria-label="Edad del paciente"
+                      >
+                        {OPCIONES_EDAD.map((o) => {
+                          const activo = edad === o;
+                          return (
+                            <button
+                              key={o}
+                              type="button"
+                              aria-pressed={activo}
+                              title={`FC normal ${RANGO_EDAD[o].lo}–${RANGO_EDAD[o].hi} lpm`}
+                              onClick={() => cambiarEdad(o)}
+                              className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sem-senal ${
+                                activo
+                                  ? "border-brand bg-brand text-white"
+                                  : "border-neutral-200 bg-white text-neutral-600 hover:border-neutral-300 hover:bg-neutral-50"
+                              }`}
+                            >
+                              {ETIQUETA_EDAD_CORTA[o]}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <p
+                        className={`mt-1.5 text-[10px] leading-snug ${
+                          edad === "desconocida"
+                            ? "font-medium text-sem-atencion"
+                            : "text-neutral-400"
+                        }`}
+                      >
+                        {edad === "desconocida"
+                          ? "Sin edad se clasifica con rangos genéricos de FC (60–160 lpm)."
+                          : `Rangos de FC normales ajustados: ${RANGO_EDAD[edad].lo}–${RANGO_EDAD[edad].hi} lpm.`}
+                      </p>
+                    </div>
                     <button
                       type="button"
                       onClick={() => inputArchivoRef.current?.click()}
-                      className="mt-4 flex h-9 items-center gap-1.5 rounded-md bg-neutral-900 px-4 text-[12.5px] font-semibold text-white transition-colors hover:bg-neutral-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sem-senal"
+                      disabled={cargandoRegistro}
+                      className="mt-4 flex h-9 items-center gap-1.5 rounded-md bg-neutral-900 px-4 text-[12.5px] font-semibold text-white transition-colors hover:bg-neutral-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sem-senal disabled:cursor-wait disabled:opacity-60 disabled:hover:bg-neutral-900"
                     >
                       <UploadCloud className="h-4 w-4" aria-hidden="true" />
-                      Seleccionar archivos
+                      {cargandoRegistro
+                        ? "Procesando en segundo plano…"
+                        : "Seleccionar archivos"}
                     </button>
+                    {cargandoRegistro ? (
+                      <p
+                        className="mt-3 text-[11px] font-medium text-brand"
+                        role="status"
+                      >
+                        Leyendo y procesando el registro en segundo plano…
+                      </p>
+                    ) : null}
                     <p className="mt-4 flex flex-wrap items-center justify-center gap-1.5 text-[10.5px] text-neutral-400">
                       <code className="rounded bg-neutral-100 px-1.5 py-0.5 font-mono text-neutral-600">
                         .hea
@@ -1374,13 +1912,28 @@ export function EcgAnalyzer() {
                       </div>
                     ) : null}
                   </section>
+                  </>
+                  ) : null}
 
-                  <div className="mt-3 md:hidden">
-                    <p className="mb-1 px-1 text-[9.5px] font-semibold uppercase tracking-[0.14em] text-neutral-400">
-                      Paciente · edad
-                    </p>
-                    {selectorEdad("edad-movil")}
-                  </div>
+                  {/* historial abierto desde el sidebar: fila de retorno */}
+                  {historialAbierto ? (
+                    <div className="flex items-center gap-2 pb-3">
+                      <button
+                        type="button"
+                        onClick={() => setHistorialAbierto(false)}
+                        aria-label="Volver al flujo del análisis"
+                        className="-ml-1 rounded p-1 text-neutral-400 transition-colors hover:bg-neutral-100 hover:text-neutral-700 focus-visible:outline-2 focus-visible:outline-sem-senal"
+                      >
+                        <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                      <h3 className="text-[14px] font-semibold text-neutral-900">
+                        Historial de análisis
+                      </h3>
+                      <p className="text-[10px] text-neutral-400">
+                        guardado local (IndexedDB) · reabrir lleva al reporte
+                      </p>
+                    </div>
+                  ) : null}
 
                   {/* análisis guardados en este navegador (IndexedDB) */}
                   <section
@@ -1472,18 +2025,48 @@ export function EcgAnalyzer() {
               </div>
             ) : null}
 
+            {/* ======== tarjeta sin picos R: el flujo queda en Analizar ======== */}
+            {!error && paso === "analizar" && estado && sinPicos && !historialAbierto ? (
+              <div className="flex min-h-[50vh] flex-1 items-center justify-center p-6">
+                <div className="tarjeta-ecg w-full max-w-[440px] p-6 text-center shadow-md">
+                  <span
+                    className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-sem-critico-suave text-sem-critico"
+                    aria-hidden="true"
+                  >
+                    <CircleAlert className="h-5 w-5" />
+                  </span>
+                  <h3 className="mt-3 text-[15px] font-semibold text-neutral-900">
+                    No se detectaron picos R en el tramo
+                  </h3>
+                  <p className="mx-auto mt-1.5 max-w-[46ch] text-[12px] leading-snug text-neutral-500">
+                    La ventana analizada no contiene latidos detectables: el
+                    registro puede estar vacío, muy ruidoso o con amplitud
+                    demasiado baja.
+                  </p>
+                  <div className="mt-4 flex flex-wrap justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={reintentarDeteccion}
+                      className="flex h-8 items-center rounded-md bg-neutral-900 px-3 text-[11.5px] font-medium text-white transition-colors hover:bg-neutral-700 focus-visible:outline-2 focus-visible:outline-sem-senal"
+                    >
+                      Reintentar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={limpiar}
+                      className="flex h-8 items-center rounded-md border border-neutral-200 bg-white px-3 text-[11.5px] font-medium text-neutral-700 transition-colors hover:bg-neutral-50"
+                    >
+                      Cargar otro registro
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
             {/* ======== vista Señal: lienzo + riel de clasificación (70/30) ======== */}
-            {!error && vistaEfectiva === "senal" && estado ? (
+            {!error && paso === "analizar" && estado && !sinPicos && !historialAbierto ? (
               <div className="flex flex-col">
                 <div className="flex flex-wrap items-center gap-2 px-3 pt-3 sm:px-4">
-                  <button
-                    type="button"
-                    onClick={() => setVista("registros")}
-                    aria-label="Volver a los registros"
-                    className="-ml-1 rounded p-1 text-neutral-400 transition-colors hover:bg-neutral-100 hover:text-neutral-700"
-                  >
-                    <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-                  </button>
                   <h3 className="min-w-0 truncate text-[14px] font-semibold text-neutral-900">
                     Registro {estado.registroNombre} · {fmt(duracion, 1)} s
                   </h3>
@@ -1517,27 +2100,20 @@ export function EcgAnalyzer() {
                 <div className="grid items-start gap-4 px-3 pb-6 pt-2 sm:px-4 lg:grid-cols-[minmax(0,7fr)_minmax(280px,3fr)]">
                   {/* columna señal (70 %): nunca hay tarjeta flotando sobre la forma de onda */}
                   <div className="flex min-w-0 flex-col gap-3">
-                    {/* lienzo con la señal; desplazable/zoomable bajo 1024 px */}
+                    {/* lienzo + inspector de cadena DSP: chips de etapa sobre
+                        el canvas principal, zoom/pan compartido entre etapas */}
                     <div className="tarjeta-ecg relative p-2">
                       <div className="overflow-x-auto">
                         <div className="relative min-w-[720px]">
-                          <EcgCanvas
+                          <InspectorCadena
                             senal={estado.senal}
-                            fs={estado.fs}
                             picos={estado.picos}
-                            altura={260}
+                            rr={estado.rr}
+                            fs={estado.fs}
+                            inspector={estado.inspector}
+                            resetKey={`${estado.registroNombre}|${estado.derivacion}|${idxLead}`}
+                            nVentanas={estado.nVentanas}
                           />
-                          {estado.rr.length > 0 && estado.picos.length > 1 ? (
-                            <span
-                              className="pointer-events-none absolute top-[6px] z-10 flex -translate-x-1/2 items-center gap-1 rounded-full border border-neutral-200/80 bg-white px-2 py-0.5 text-[9.5px] font-semibold text-neutral-600 shadow-sm"
-                              style={{
-                                left: `${Math.min(85, Math.max(10, (estado.picos[1] / estado.senal.length) * 100))}%`,
-                              }}
-                            >
-                              <span className="h-1.5 w-1.5 rounded-full bg-sem-senal" aria-hidden="true" />
-                              RR {fmt(estado.rr[0], 0)} ms
-                            </span>
-                          ) : null}
                         </div>
                       </div>
                     </div>
@@ -1580,13 +2156,7 @@ export function EcgAnalyzer() {
                           { t: "FC media", v: `${fmt(medidasAhora.ctx.fc, 0)} lpm` },
                           { t: "RR medio", v: `${fmt(medidasAhora.ctx.rrMedio, 0)} ms` },
                           {
-                            t: "SDNN",
-                            v: Number.isFinite(medidasAhora.ctx.sdnn)
-                              ? `${fmt(medidasAhora.ctx.sdnn, 0)} ms`
-                              : "—",
-                          },
-                          {
-                            t: "RMSSD",
+                            t: "RMSSD (USHRV)",
                             v: Number.isFinite(medidasAhora.ctx.rmssd)
                               ? `${fmt(medidasAhora.ctx.rmssd, 0)} ms`
                               : "—",
@@ -1731,44 +2301,24 @@ export function EcgAnalyzer() {
                       </div>
                     )}
 
+                    {/* avance al reporte lo decide el usuario; aquí
+                        quedan las acciones sobre el análisis actual */}
                     <div className="flex flex-col gap-2">
                       <button
                         type="button"
-                        onClick={analizar}
-                        disabled={!!progreso}
-                        className="flex h-8 items-center justify-center gap-1.5 rounded-md bg-neutral-900 px-3 text-[11.5px] font-medium text-white transition-colors hover:bg-neutral-700 disabled:cursor-wait disabled:opacity-60"
+                        onClick={continuarAlReporte}
+                        disabled={!resultado}
+                        className="flex h-8 items-center justify-center rounded-md bg-neutral-900 px-3 text-[11.5px] font-medium text-white transition-colors hover:bg-neutral-700 disabled:cursor-not-allowed disabled:opacity-40"
                       >
-                        <Play className="h-3 w-3 fill-white" aria-hidden="true" />
-                        {progreso ? "Analizando…" : "Analizar señal"}
+                        Continuar al reporte
                       </button>
                       <button
                         type="button"
-                        onClick={irAReporte}
-                        disabled={estado.picos.length < 2}
-                        title={
-                          estado.picos.length < 2
-                            ? "Sin picos R detectables no hay reporte"
-                            : undefined
-                        }
-                        className="flex h-8 items-center justify-center rounded-md border border-neutral-200 bg-white px-3 text-[11.5px] font-medium text-neutral-700 transition-colors hover:bg-neutral-50 disabled:cursor-not-allowed disabled:opacity-40"
-                      >
-                        Ver reporte
-                      </button>
-                      <button
-                        type="button"
-                        onClick={exportar}
+                        onClick={() => exportar()}
                         disabled={generandoPdf}
                         className="flex h-8 items-center justify-center rounded-md border border-neutral-200 bg-white px-3 text-[11.5px] font-medium text-neutral-700 transition-colors hover:bg-neutral-50 disabled:opacity-50"
                       >
                         {generandoPdf ? "Generando PDF…" : "Exportar PDF"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={limpiar}
-                        className="flex h-8 items-center justify-center gap-1.5 rounded-md border border-neutral-200 bg-white px-3 text-[11.5px] font-medium text-neutral-700 transition-colors hover:bg-neutral-50"
-                      >
-                        <X className="h-3 w-3" aria-hidden="true" />
-                        Limpiar
                       </button>
                     </div>
                   </aside>
@@ -1777,18 +2327,10 @@ export function EcgAnalyzer() {
             ) : null}
 
             {/* ======== vista Reporte ======== */}
-            {!error && vistaEfectiva === "reporte" && resultado ? (
+            {!error && paso === "reporte" && resultado && !historialAbierto ? (
               <div className="px-3 py-4 pb-10 sm:px-4 sm:py-5">
                 <div className="mx-auto w-full max-w-[1120px]">
                   <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setVista("senal")}
-                      aria-label="Volver a la señal"
-                      className="-ml-1 rounded p-1 text-neutral-400 transition-colors hover:bg-neutral-100 hover:text-neutral-700"
-                    >
-                      <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-                    </button>
                     <h3 className="text-[14px] font-semibold text-neutral-900">
                       Reporte del análisis
                     </h3>
@@ -1799,21 +2341,26 @@ export function EcgAnalyzer() {
                     >
                       {resultado.res.clase}
                     </span>
+                    {/* edad del contexto de clasificación: explícita en el
+                        reporte, con aviso si se usaron rangos genéricos */}
+                    {edad === "desconocida" ? (
+                      <span
+                        className="rounded border border-sem-atencion-borde bg-sem-atencion-suave px-1.5 py-px text-[9px] font-bold tracking-[0.08em] text-sem-atencion"
+                        title="El reporte usa rangos de FC genéricos (60–160 lpm)"
+                      >
+                        Edad no indicada · rangos FC genéricos
+                      </span>
+                    ) : (
+                      <span className="rounded border border-neutral-200 bg-white px-1.5 py-px text-[9px] font-medium text-neutral-500">
+                        {RANGO_EDAD[edad].label}
+                      </span>
+                    )}
                   </div>
                   <div className="mt-3 grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_340px]">
                     <div className="flex min-w-0 flex-col gap-4">
                       <div className="rounded-lg border border-neutral-200/80 bg-white p-4 shadow-sm sm:p-5">
                         <ResultadoPanel res={resultado.res} ctx={resultado.ctx} onOtro={limpiar} />
                       </div>
-                      {estado ? (
-                        <div className="rounded-lg border border-neutral-200/80 bg-white p-4 shadow-sm sm:p-5">
-                          <TiraInteractiva
-                            senal={estado.senal}
-                            fs={estado.fs}
-                            picos={estado.picos}
-                          />
-                        </div>
-                      ) : null}
                     </div>
                     <div className="flex flex-col gap-3">
                       <PreviaReportePdf
@@ -1826,7 +2373,7 @@ export function EcgAnalyzer() {
                         picos={estado?.picos}
                         hashTramo={hashEstado ?? undefined}
                         esDemo={demoCargado != null}
-                        senalPorLead={estado?.leads}
+                        cadenaDsp={cadenaDspPdf ?? undefined}
                       />
                       {/* descarga dual (PDF + JSON) y resumen para telemedicina */}
                       <div className="flex flex-wrap gap-2">
@@ -1855,11 +2402,6 @@ export function EcgAnalyzer() {
                           {copiado ? "Copiado" : "Copiar resumen"}
                         </button>
                       </div>
-                      <p className="px-1 text-[9.5px] leading-snug text-neutral-400">
-                        El JSON contiene probabilidades, medidas, advertencias,
-                        versión del motor y hash del tramo: permite reanálisis y
-                        alimenta la sección «Registros» entre sesiones.
-                      </p>
                     </div>
                   </div>
                 </div>
@@ -1879,15 +2421,12 @@ export function EcgAnalyzer() {
             Demo académica — no es un dispositivo médico ni reemplaza la
             evaluación de un profesional de la salud.
           </span>
-          {estado ? (
-            <span className="ml-auto hidden items-center gap-1 sm:flex">
-              <Check className="h-2.5 w-2.5" strokeWidth={3} aria-hidden="true" />
-              {resultado
-                ? "Analizado en el navegador"
-                : "Señal procesada en el navegador"}
-            </span>
-          ) : null}
         </footer>
+      </div>
+
+      {/* anuncios de transición del flujo para lectores de pantalla */}
+      <div role="status" aria-live="polite" className="sr-only">
+        {anuncio}
       </div>
 
       {/* avisos no bloqueantes (reapertura de análisis, errores menores) */}

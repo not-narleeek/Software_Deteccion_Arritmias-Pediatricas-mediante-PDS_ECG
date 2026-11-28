@@ -142,25 +142,11 @@ export function ResultadoPanel({ res, ctx, onOtro }: Props) {
       tooltip: "Intervalo medio entre picos R consecutivos; el inverso de la FC (60000 / RR).",
     },
     {
-      dt: "SDNN",
-      dd: Number.isFinite(ctx.sdnn) ? `${fmt(ctx.sdnn, 0)} ms` : "—",
-      estado: "info",
-      tooltip:
-        "Desvío estándar de los intervalos RR. Con solo 10 s de señal es indicativo del tramo, no HRV clínica válida (requiere ≥5 min).",
-    },
-    {
-      dt: "RMSSD",
+      dt: "RMSSD (USHRV)",
       dd: Number.isFinite(ctx.rmssd) ? `${fmt(ctx.rmssd, 0)} ms` : "—",
       estado: "info",
       tooltip:
-        "Raíz del promedio cuadrático de las diferencias sucesivas de RR. Indicativo en ventanas cortas; no es diagnóstico.",
-    },
-    {
-      dt: "pNN50",
-      dd: Number.isFinite(ctx.pnn50) ? `${fmt(ctx.pnn50, 0)} %` : "—",
-      estado: "info",
-      tooltip:
-        "Porcentaje de diferencias RR sucesivas mayores de 50 ms. Indicativo en ventanas cortas; no es diagnóstico.",
+        "Raíz del promedio cuadrático de las diferencias sucesivas de RR. Aproximación ultra-short-term en la ventana de 10 s; no es HRV clínica (los estándares requieren ≥5 min) ni diagnóstico. SDNN y pNN50 se omiten por no ser fiables en tramos ultra-cortos.",
     },
     {
       dt: "Regularidad",
@@ -306,8 +292,9 @@ export function ResultadoPanel({ res, ctx, onOtro }: Props) {
           </TooltipProvider>
           <p className="mt-2 flex items-center gap-1.5 text-[11px] text-slate-500">
             <Info className="h-3 w-3 shrink-0" aria-hidden="true" />
-            SDNN, RMSSD y pNN50 con ventana de 10 s son indicativos, no HRV
-            clínica válida (los estándares requieren ≥5 min).
+            RMSSD se reporta como aproximación USHRV de la ventana de 10 s; no
+            es HRV clínica válida (los estándares requieren ≥5 min) y SDNN y
+            pNN50 se omiten por no ser fiables en tramos ultra-cortos.
           </p>
 
           {/* tabla de rangos FC por grupo etario (la edad se elige en la barra lateral) */}
@@ -394,12 +381,6 @@ export function ResultadoPanel({ res, ctx, onOtro }: Props) {
             </p>
           )}
         </div>
-
-        <p className="text-xs leading-relaxed text-neutral-400">
-          Las probabilidades provienen del clasificador heurístico de
-          demostración del portal; no corresponden al modelo F22 del proyecto.
-          Confirme siempre con la evaluación clínica.
-        </p>
 
         <div className="flex flex-wrap gap-2.5">
           <Button

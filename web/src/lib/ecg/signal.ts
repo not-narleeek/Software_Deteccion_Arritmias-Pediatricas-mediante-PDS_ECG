@@ -689,9 +689,9 @@ function evaluarReglas(
     id: "hrv-ventana-corta",
     severidad: "info",
     texto:
-      "SDNN, RMSSD y pNN50 provienen de una ventana de 10 s: son indicativos del tramo, no HRV clínica válida (los estándares requieren ≥5 min).",
+      "La variabilidad se reporta solo como RMSSD, aproximación ultra-short-term (USHRV) de la ventana de 10 s: no es HRV clínica válida (los estándares requieren ≥5 min). SDNN y pNN50 se omiten por no ser fiables en tramos ultra-cortos.",
     accion:
-      "Interprete la variabilidad solo como referencia cualitativa del tramo analizado.",
+      "Interprete el RMSSD solo como referencia cualitativa del tramo analizado.",
   });
   if (clase === "VT") {
     out.push({

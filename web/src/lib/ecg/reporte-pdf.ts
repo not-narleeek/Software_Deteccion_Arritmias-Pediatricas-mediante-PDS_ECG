@@ -50,11 +50,11 @@ export interface DatosReportePdf {
   picos?: number[];
   /** Hash SHA-256 (prefijo 64 bits) del tramo analizado, para trazabilidad. */
   hashTramo?: string;
-  /** Tiras de contexto por derivación para el anexo del PDF. */
-  senalPorLead?: {
-    nombre: string;
-    senal: ArrayLike<number>;
-    picos: number[];
+  /** Fila «Cadena DSP aplicada»: etapa, parámetros y efecto medido. */
+  cadenaDsp?: {
+    etapa: string;
+    parametros: string;
+    efecto: string;
   }[];
   fechaStr: string;
 }
@@ -374,9 +374,7 @@ export function armarPdf(
     [
       ["FC media", `${fmt(d.ctx.fc, 0)} lpm`],
       ["RR medio", `${fmt(d.ctx.rrMedio, 0)} ms`],
-      ["SDNN", Number.isFinite(d.ctx.sdnn) ? `${fmt(d.ctx.sdnn, 0)} ms` : "—"],
-      ["RMSSD", Number.isFinite(d.ctx.rmssd) ? `${fmt(d.ctx.rmssd, 0)} ms` : "—"],
-      ["pNN50", Number.isFinite(d.ctx.pnn50) ? `${fmt(d.ctx.pnn50, 0)} %` : "—"],
+      ["RMSSD (USHRV)", Number.isFinite(d.ctx.rmssd) ? `${fmt(d.ctx.rmssd, 0)} ms` : "—"],
       [
         "Regularidad (CV de RR)",
         `${fmt(d.ctx.cv, 3)}${d.ctx.cv <= 0.06 ? " (regular)" : d.ctx.cv <= 0.12 ? " (mod. irregular)" : " (irregular)"}`,
@@ -412,6 +410,59 @@ export function armarPdf(
       COLOR_GRIS_CLARO,
     );
     y += 5;
+  }
+
+  /* ===== 2-bis · cadena DSP aplicada ===== */
+  if (d.cadenaDsp?.length) {
+    nuevoRenglon(10);
+    t(
+      "Cadena DSP aplicada (remuestreo, filtros en fase cero y normalización, con su efecto medido)",
+      MARGEN,
+      y,
+      8.5,
+      "bold",
+      COLOR_TEXTO,
+    );
+    y += 5.5;
+    const COLS_DSP = [
+      { titulo: "Etapa", ancho: 36 },
+      { titulo: "Parámetros", ancho: 62 },
+      { titulo: "Efecto medido", ancho: 82 },
+    ];
+    /* cabecera de la tabla */
+    nuevoRenglon(7);
+    doc.setFillColor("#f3f4f6");
+    doc.rect(MARGEN, y - 4.2, ANCHO, 6, "F");
+    let cxDsp = MARGEN;
+    for (const col of COLS_DSP) {
+      t(col.titulo, cxDsp + 1.6, y, 7.5, "bold", "#374151", col.ancho - 3);
+      cxDsp += col.ancho;
+    }
+    y += 4.4;
+    d.cadenaDsp.forEach((f, i) => {
+      doc.setFontSize(7.6);
+      const lineas = [f.etapa, f.parametros, f.efecto].map((c, j) =>
+        doc.splitTextToSize(limpiar(c), COLS_DSP[j].ancho - 3),
+      );
+      const alto = Math.max(...lineas.map((l) => l.length)) * 3.4 + 2.2;
+      nuevoRenglon(alto + 1);
+      if (i % 2 === 1) {
+        doc.setFillColor("#fafafa");
+        doc.rect(MARGEN, y - 3.2, ANCHO, alto, "F");
+      }
+      let cxDsp = MARGEN;
+      lineas.forEach((l, j) => {
+        doc.setFont("helvetica", j === 0 ? "bold" : "normal");
+        doc.setTextColor(j === 0 ? COLOR_TEXTO : "#374151");
+        doc.text(l, cxDsp + 1.6, y);
+        cxDsp += COLS_DSP[j].ancho;
+      });
+      doc.setDrawColor(COLOR_LINEA);
+      doc.setLineWidth(0.2);
+      doc.line(MARGEN, y + alto - 3, MARGEN + ANCHO, y + alto - 3);
+      y += alto;
+    });
+    y += 2;
   }
 
   /* ===== 3 · desglose auditable ===== */
@@ -589,58 +640,6 @@ export function armarPdf(
   doc.setTextColor(COLOR_GRIS);
   doc.text(lineasAviso, MARGEN + 3, y);
   y += altoAviso;
-
-  /* ===== 6 · metodología de la demo ===== */
-  seccion("6. Metodología de la demo");
-  const METODO = [
-    "1. Carga WFDB: el .hea define señales y frecuencia; el .dat se decodifica a mV (formatos 16, 24, 32, 80, 160 y 212) con semántica idéntica a wfdb-python. Se verifica la coherencia entre las muestras declaradas y disponibles, y el número de derivaciones del registro. Si la frecuencia declarada difiere de 500 Hz (corpus ZZU pECG), la señal se remuestrea a 500 Hz (anti-alias + interpolación lineal) y luego se aplica la cadena DSP del proyecto (HP 0,5 Hz · notch 50 Hz · LP 40 Hz, fase cero), como antes del modelo DL.",
-    "2. Selección de derivación: II si el registro la tiene; si no, la primera disponible.",
-    "3. Detección de picos R: umbral adaptativo sobre la señal suavizada (aprox. 10 ms) con distancia mínima de 200 ms entre picos (máximo 300 lpm).",
-    "4. Métricas: intervalos RR válidos entre 250 y 2500 ms; FC media, SDNN, RMSSD, pNN50 y CV de RR; ancho QRS medio; espículas de marcapasos; calidad de señal (SQI heurístico). La variabilidad con ventana de 10 s es indicativa, no HRV clínica válida.",
-    "5. Clasificación: heurístico didáctico de 5 clases (Sinusal, SVT, VT, Paced, Otro) con desglose auditable en la sección 3 y motor de advertencias por severidad. No es el modelo F22 del proyecto.",
-    `6. Trazabilidad: hash SHA-256 del tramo analizado (${d.hashTramo ?? "no disponible"}) calculado sobre la derivación, la frecuencia y los bytes de la señal.`,
-  ];
-  for (const m of METODO) {
-    const lineasM = doc.splitTextToSize(limpiar(m), ANCHO);
-    nuevoRenglon(lineasM.length * 3.8 + 1.5);
-    doc.setFont("helvetica", "normal");
-    doc.setFontSize(8.2);
-    doc.setTextColor("#374151");
-    doc.text(lineasM, MARGEN, y);
-    y += lineasM.length * 3.8 + 1.8;
-  }
-
-  /* ===== anexo · tiras por derivación ===== */
-  if (d.senalPorLead && d.senalPorLead.length) {
-    doc.addPage();
-    pagina = doc.getNumberOfPages();
-    doc.setPage(pagina);
-    y = 20;
-    doc.setFillColor(COLOR_MARCA);
-    doc.rect(MARGEN, y - 3.6, 1.6, 4.6, "F");
-    t("ANEXO · TIRAS POR DERIVACIÓN (10 s)", MARGEN + 4, y, 10.5, "bold", COLOR_TEXTO);
-    y += 8;
-    for (const lead of d.senalPorLead) {
-      const pngAnexo = trazoDataUrl(lead.senal, lead.picos);
-      if (!pngAnexo) continue;
-      const altoAnexo = (ANCHO * 420) / 1600;
-      nuevoRenglon(altoAnexo + 9);
-      t(lead.nombre, MARGEN, y, 8.5, "bold", COLOR_GRIS);
-      y += 3.4;
-      doc.addImage(pngAnexo, "JPEG", MARGEN, y, ANCHO, altoAnexo);
-      doc.setDrawColor(COLOR_LINEA);
-      doc.rect(MARGEN, y, ANCHO, altoAnexo);
-      y += altoAnexo + 5;
-    }
-    t(
-      "Las tiras del anexo son de contexto visual; el análisis y la clasificación corresponden a la derivación indicada en la sección 2.",
-      MARGEN,
-      y,
-      7.8,
-      "italic",
-      COLOR_GRIS_CLARO,
-    );
-  }
 
   /* ===== pie de página en todas las páginas ===== */
   const nPaginas = doc.getNumberOfPages();
