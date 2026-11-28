@@ -1090,7 +1090,6 @@ export function EcgAnalyzer() {
                           <code className="rounded bg-neutral-100 px-1.5 py-0.5 font-mono text-neutral-600">
                             .dat
                           </code>
-                          <span className="ml-1">· sin CSV</span>
                         </p>
                         <input
                           ref={inputArchivoRef}
