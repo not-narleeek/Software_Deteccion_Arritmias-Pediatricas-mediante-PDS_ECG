@@ -91,6 +91,33 @@
   --sidebar-accent-foreground: oklch(0.205 0 0);
   --sidebar-border: oklch(0.922 0 0);
   --sidebar-ring: oklch(0.708 0 0);
+
+  /* ---- Design tokens del analizador ---- */
+  /* Escala de espaciado de 8 px */
+  --sp-1: 8px;
+  --sp-2: 16px;
+  --sp-3: 24px;
+  --sp-4: 32px;
+  --sp-5: 40px;
+  --sp-6: 48px;
+  /* Tarjeta unificada */
+  --ecg-card-radius: 12px;
+  --ecg-card-border: #E2E8F0;
+  /* Colores semánticos (solo significado, nunca decoración):
+     verde=normal · ámbar=atención · rojo=crítico · azul=señal · violeta=marcapasos */
+  --sem-normal: #15803D;      /* verde 700 — AA sobre blanco */
+  --sem-normal-suave: #F0FDF4;
+  --sem-normal-borde: #BBF7D0;
+  --sem-atencion: #B45309;    /* ámbar 700 */
+  --sem-atencion-suave: #FFFBEB;
+  --sem-atencion-borde: #FDE68A;
+  --sem-critico: #B91C1C;     /* rojo 700 */
+  --sem-critico-suave: #FEF2F2;
+  --sem-critico-borde: #FECACA;
+  --sem-senal: var(--brand);  /* azul de marca = señal */
+  --sem-marcapasos: #6D28D9;  /* violeta 700 */
+  --sem-marcapasos-suave: #F5F3FF;
+  --sem-marcapasos-borde: #DDD6FE;
 }
 
 .dark {
@@ -228,3 +255,42 @@ body::-webkit-scrollbar-thumb:hover {
   background: var(--brand);
   background-clip: content-box;
 }
+
+/* ---- Tokens expuestos a Tailwind (tema) ---- */
+@theme inline {
+  --color-sem-normal: var(--sem-normal);
+  --color-sem-normal-suave: var(--sem-normal-suave);
+  --color-sem-normal-borde: var(--sem-normal-borde);
+  --color-sem-atencion: var(--sem-atencion);
+  --color-sem-atencion-suave: var(--sem-atencion-suave);
+  --color-sem-atencion-borde: var(--sem-atencion-borde);
+  --color-sem-critico: var(--sem-critico);
+  --color-sem-critico-suave: var(--sem-critico-suave);
+  --color-sem-critico-borde: var(--sem-critico-borde);
+  --color-sem-senal: var(--sem-senal);
+  --color-sem-marcapasos: var(--sem-marcapasos);
+  --color-sem-marcapasos-suave: var(--sem-marcapasos-suave);
+  --color-sem-marcapasos-borde: var(--sem-marcapasos-borde);
+  --spacing-sp-1: 8px;
+  --spacing-sp-2: 16px;
+  --spacing-sp-3: 24px;
+  --spacing-sp-4: 32px;
+  --spacing-sp-5: 40px;
+  --spacing-sp-6: 48px;
+}
+
+/* Tarjeta unificada del analizador: radio 12 px, borde #E2E8F0 */
+.tarjeta-ecg {
+  border-radius: var(--ecg-card-radius);
+  border: 1px solid var(--ecg-card-border);
+  background: #fff;
+}
+
+/* Anillo de foco visible consistente (teclado) */
+.foco-ecg:focus-visible {
+  outline: 2px solid var(--sem-senal);
+  outline-offset: 2px;
+}
+
+/* touch */
+.tarjeta-ecg { box-sizing: border-box; }

@@ -46,6 +46,14 @@ export interface DatosReportePdf {
   /** Señal analizada: incluye el trazo en el PDF si se entrega. */
   senal?: ArrayLike<number>;
   picos?: number[];
+  /** Hash SHA-256 (prefijo 64 bits) del tramo analizado, para trazabilidad. */
+  hashTramo?: string;
+  /** Tiras de contexto por derivación para el anexo del PDF. */
+  senalPorLead?: {
+    nombre: string;
+    senal: ArrayLike<number>;
+    picos: number[];
+  }[];
   fechaStr: string;
 }
 
@@ -341,6 +349,7 @@ export function armarPdf(
       ["Duración analizada", `${fmt(d.registro.duracionS, 1)} s`],
       ["Picos R detectados", `${d.registro.nPicos}`],
       ["Intervalos RR válidos", `${d.registro.nRR}`],
+      ["Hash del tramo (SHA-256)", d.hashTramo ?? "No disponible"],
     ],
     3,
   );
@@ -531,12 +540,18 @@ export function armarPdf(
   /* ===== 5 · advertencias ===== */
   seccion("5. Advertencias y limitaciones");
   if (d.res.advertencias.length) {
+    const COLOR_SEV: Record<string, string> = {
+      critico: "#dc2626",
+      advertencia: "#b45309",
+      info: "#475569",
+    };
     for (const a of d.res.advertencias) {
-      const lineas = doc.splitTextToSize(limpiar(a), ANCHO);
+      const texto = `[${a.severidad.toUpperCase()}] ${a.texto} Acción sugerida: ${a.accion}`;
+      const lineas = doc.splitTextToSize(limpiar(texto), ANCHO);
       nuevoRenglon(lineas.length * 4 + 2);
       doc.setFont("helvetica", "normal");
       doc.setFontSize(8.8);
-      doc.setTextColor("#dc2626");
+      doc.setTextColor(COLOR_SEV[a.severidad] ?? "#dc2626");
       doc.text(lineas, MARGEN, y);
       y += lineas.length * 4 + 2.5;
     }
@@ -560,6 +575,58 @@ export function armarPdf(
   doc.setTextColor(COLOR_GRIS);
   doc.text(lineasAviso, MARGEN + 3, y);
   y += altoAviso;
+
+  /* ===== 6 · metodología de la demo ===== */
+  seccion("6. Metodología de la demo");
+  const METODO = [
+    "1. Carga WFDB: el .hea define señales y frecuencia; el .dat se decodifica a mV (formatos 16, 24, 32, 80, 160 y 212) con semántica idéntica a wfdb-python. Se verifica que la frecuencia sea 500 Hz, la coherencia entre las muestras declaradas y disponibles, y el número de derivaciones del registro.",
+    "2. Selección de derivación: II si el registro la tiene; si no, la primera disponible.",
+    "3. Detección de picos R: umbral adaptativo sobre la señal suavizada (aprox. 10 ms) con distancia mínima de 200 ms entre picos (máximo 300 lpm).",
+    "4. Métricas: intervalos RR válidos entre 250 y 2500 ms; FC media, SDNN, RMSSD, pNN50 y CV de RR; ancho QRS medio; espículas de marcapasos; calidad de señal (SQI heurístico). La variabilidad con ventana de 10 s es indicativa, no HRV clínica válida.",
+    "5. Clasificación: heurístico didáctico de 5 clases (Sinusal, SVT, VT, Paced, Otro) con desglose auditable en la sección 3 y motor de advertencias por severidad. No es el modelo F22 del proyecto.",
+    `6. Trazabilidad: hash SHA-256 del tramo analizado (${d.hashTramo ?? "no disponible"}) calculado sobre la derivación, la frecuencia y los bytes de la señal.`,
+  ];
+  for (const m of METODO) {
+    const lineasM = doc.splitTextToSize(limpiar(m), ANCHO);
+    nuevoRenglon(lineasM.length * 3.8 + 1.5);
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(8.2);
+    doc.setTextColor("#374151");
+    doc.text(lineasM, MARGEN, y);
+    y += lineasM.length * 3.8 + 1.8;
+  }
+
+  /* ===== anexo · tiras por derivación ===== */
+  if (d.senalPorLead && d.senalPorLead.length) {
+    doc.addPage();
+    pagina = doc.getNumberOfPages();
+    doc.setPage(pagina);
+    y = 20;
+    doc.setFillColor(COLOR_MARCA);
+    doc.rect(MARGEN, y - 3.6, 1.6, 4.6, "F");
+    t("ANEXO · TIRAS POR DERIVACIÓN (10 s)", MARGEN + 4, y, 10.5, "bold", COLOR_TEXTO);
+    y += 8;
+    for (const lead of d.senalPorLead) {
+      const pngAnexo = trazoDataUrl(lead.senal, lead.picos);
+      if (!pngAnexo) continue;
+      const altoAnexo = (ANCHO * 420) / 1600;
+      nuevoRenglon(altoAnexo + 9);
+      t(lead.nombre, MARGEN, y, 8.5, "bold", COLOR_GRIS);
+      y += 3.4;
+      doc.addImage(pngAnexo, "JPEG", MARGEN, y, ANCHO, altoAnexo);
+      doc.setDrawColor(COLOR_LINEA);
+      doc.rect(MARGEN, y, ANCHO, altoAnexo);
+      y += altoAnexo + 5;
+    }
+    t(
+      "Las tiras del anexo son de contexto visual; el análisis y la clasificación corresponden a la derivación indicada en la sección 2.",
+      MARGEN,
+      y,
+      7.8,
+      "italic",
+      COLOR_GRIS_CLARO,
+    );
+  }
 
   /* ===== pie de página en todas las páginas ===== */
   const nPaginas = doc.getNumberOfPages();
@@ -589,14 +656,48 @@ export function armarPdf(
   return doc;
 }
 
-/** Genera el PDF completo y lo descarga como archivo. */
-export async function generarReportePdf(d: DatosReportePdf): Promise<void> {
+/** Nombre de archivo para el reporte del registro indicado. */
+function nombreArchivo(d: DatosReportePdf): string {
+  return `reporte_ecg_${d.registro.nombre.replace(/[^\w.-]+/g, "_").slice(0, 48) || "demo"}.pdf`;
+}
+
+/** Construye el documento completo: jsPDF dinámico + logo + trazo rasterizado. */
+async function construirReportePdf(
+  d: DatosReportePdf,
+): Promise<{ doc: jsPDF; nombre: string }> {
   const [{ jsPDF }, logo] = await Promise.all([
     import("jspdf"),
     logoDataUrl(),
   ]);
   const trazo = d.senal ? trazoDataUrl(d.senal, d.picos ?? []) : null;
-  const doc = armarPdf(jsPDF, d, logo, trazo);
-  const nombre = `reporte_ecg_${d.registro.nombre.replace(/[^\w.-]+/g, "_").slice(0, 48) || "demo"}.pdf`;
+  return { doc: armarPdf(jsPDF, d, logo, trazo), nombre: nombreArchivo(d) };
+}
+
+/** Genera el PDF completo y lo descarga como archivo. */
+export async function generarReportePdf(d: DatosReportePdf): Promise<void> {
+  const { doc, nombre } = await construirReportePdf(d);
   doc.save(nombre);
+}
+
+/** PDF listo para previsualizar: URL de objeto y su liberación explícita. */
+export interface ReportePreviaPdf {
+  /** URL blob: para el visor integrado y para descargar el mismo archivo. */
+  url: string;
+  /** Nombre de archivo sugerido para la descarga. */
+  nombre: string;
+  /** Libera la URL del objeto (al regenerar o al desmontar la vista). */
+  revocar: () => void;
+}
+
+/** Genera el PDF y lo devuelve como URL de objeto para la vista previa. */
+export async function generarReportePrevia(
+  d: DatosReportePdf,
+): Promise<ReportePreviaPdf> {
+  const { doc, nombre } = await construirReportePdf(d);
+  const url = String(doc.output("bloburl"));
+  return {
+    url,
+    nombre,
+    revocar: () => URL.revokeObjectURL(url),
+  };
 }

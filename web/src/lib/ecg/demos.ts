@@ -11,33 +11,38 @@ export interface InfoDemo {
   id: TipoDemo;
   nombre: string;
   descripcion: string;
-  dot: string; // clase de color Tailwind del indicador
+  lpm: number; // frecuencia cardiaca típica del caso (chip comparativo)
+  tinta: string; // clase de color Tailwind de la tira de ritmo
 }
 
 export const DEMOS: InfoDemo[] = [
   {
     id: "demo_sinusal",
     nombre: "Niño sano (Sinusal)",
-    descripcion: "Ritmo sinusal regular, ~118 lpm, QRS estrecho",
-    dot: "bg-emerald-500",
+    descripcion: "Ritmo sinusal regular, QRS estrecho",
+    lpm: 118,
+    tinta: "text-emerald-500",
   },
   {
     id: "demo_svt",
     nombre: "Taquicardia (SVT)",
-    descripcion: "Taquicardia supraventricular, ~188 lpm, QRS estrecho",
-    dot: "bg-amber-500",
+    descripcion: "Taquicardia supraventricular, QRS estrecho",
+    lpm: 188,
+    tinta: "text-amber-500",
   },
   {
     id: "demo_vt",
     nombre: "Taquicardia ventricular (VT)",
-    descripcion: "Taquicardia ventricular, ~168 lpm, QRS ancho",
-    dot: "bg-red-500",
+    descripcion: "Taquicardia ventricular, QRS ancho",
+    lpm: 168,
+    tinta: "text-red-500",
   },
   {
     id: "demo_paced",
     nombre: "Marcapasos (Paced)",
-    descripcion: "Ritmo de marcapasos, ~96 lpm, espículas antes de cada QRS",
-    dot: "bg-violet-500",
+    descripcion: "Ritmo de marcapasos, espícula antes de cada QRS",
+    lpm: 96,
+    tinta: "text-violet-500",
   },
 ];
 

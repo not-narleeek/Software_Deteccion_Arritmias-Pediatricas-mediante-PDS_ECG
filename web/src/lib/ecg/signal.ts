@@ -195,6 +195,84 @@ export function hayEspiculas(
   return evaluados >= 3 ? conEspicula / evaluados > 0.5 : null;
 }
 
+/* ---------- calidad de señal (SQI heurístico de demostración) ---------- */
+export interface CalidadSenal {
+  /** Puntaje 0–1: 1 = sin señales de mala calidad. */
+  puntaje: number;
+  /** Proporción de muestras con saltos de ruido de alta frecuencia. */
+  ruidoAltaFrec: number;
+  /** Amplitud del deambulo de línea base relativa a la señal (razón de desvíos). */
+  deambuloBase: number;
+  /** Proporción de muestras en tramos planos (posible electrodo suelto). */
+  plano: number;
+}
+
+/**
+ * SQI simple y explicable: penaliza tramos planos, ruido de alta
+ * frecuencia y deambulo de línea base. Las muestras cercanas a cada
+ * pico R (y la ventana previa, donde viven las espículas) quedan
+ * excluidas para no penalizar QRS ni estimulación electrónica.
+ */
+export function calidadSenal(
+  sig: ArrayLike<number>,
+  fs: number,
+  picos: number[] = [],
+): CalidadSenal {
+  const n = sig.length;
+  const vacio = { puntaje: 0, ruidoAltaFrec: 0, deambuloBase: 0, plano: 0 };
+  if (n < Math.round(fs)) return vacio; // menos de 1 s: no evaluable
+
+  /* máscara de muestras excluidas: ± ventana alrededor de cada QRS */
+  const excl = new Uint8Array(n);
+  const antes = Math.round(0.1 * fs);
+  const despues = Math.round(0.06 * fs);
+  for (const p of picos) {
+    for (let i = Math.max(0, p - antes); i <= Math.min(n - 1, p + despues); i++) {
+      excl[i] = 1;
+    }
+  }
+
+  /* componente lenta (~1 s) para medir el deambulo de línea base */
+  const W = Math.max(1, Math.round(fs));
+  let acc = 0;
+  const lenta = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    acc += sig[i];
+    if (i >= W) acc -= sig[i - W];
+    lenta[i] = acc / Math.min(i + 1, W);
+  }
+
+  const difs: number[] = [];
+  for (let i = 1; i < n; i++) if (!excl[i] || !excl[i - 1]) difs.push(Math.abs(sig[i] - sig[i - 1]));
+  difs.sort((a, b) => a - b);
+  const mad = difs[Math.floor(difs.length / 2)] || 1e-9;
+
+  let ruido = 0;
+  let plano = 0;
+  let evaluadas = 0;
+  for (let i = 1; i < n; i++) {
+    if (excl[i] && excl[i - 1]) continue;
+    evaluadas++;
+    const d = Math.abs(sig[i] - sig[i - 1]);
+    if (d > 8 * mad) ruido++;
+    if (d < 1e-5) plano++;
+  }
+  const deambulo = desv(Array.from(lenta)) / (desv(Array.from(sig)) || 1e-9);
+  const pRuido = evaluadas ? ruido / evaluadas : 0;
+  const pPlano = evaluadas ? plano / evaluadas : 0;
+
+  let puntaje = 1;
+  if (deambulo > 0.5) puntaje -= 0.3 * Math.min(1, (deambulo - 0.5) / 0.7);
+  if (pRuido > 0.01) puntaje -= 0.3 * Math.min(1, pRuido / 0.05);
+  if (pPlano > 0.01) puntaje -= 0.4 * Math.min(1, pPlano / 0.1);
+  return {
+    puntaje: Math.max(0, Math.min(1, puntaje)),
+    ruidoAltaFrec: pRuido,
+    deambuloBase: deambulo,
+    plano: pPlano,
+  };
+}
+
 /* ---------- métricas de variabilidad ---------- */
 export interface MetricasRR {
   n: number;
@@ -224,12 +302,66 @@ export interface ContextoClasificacion extends MetricasRR {
   anchoQRS: number | null;
   espiculas: boolean | null;
   edad: ClaveEdad;
+  /** Calidad de señal del tramo (SQI heurístico). */
+  sqi: CalidadSenal;
 }
+
+/* ---------- severidades: motor de advertencias ---------- */
+
+export type Severidad = "info" | "advertencia" | "critico";
+
+/** Advertencia estructurada: qué se observó y qué hacer al respecto. */
+export interface Advertencia {
+  /** Identificador estable de la regla que la disparó. */
+  id: string;
+  severidad: Severidad;
+  /** Hallazgo observado en el tramo. */
+  texto: string;
+  /** Acción recomendada para el usuario. */
+  accion: string;
+}
+
+export const ORDEN_SEVERIDAD: Record<Severidad, number> = {
+  critico: 0,
+  advertencia: 1,
+  info: 2,
+};
+
+/* Certeza mínima y margen top1−top2 para considerar incierta la clasificación */
+export const CONFIANZA_MIN = 0.7;
+export const MARGEN_INCIERTO = 0.15;
+
+/* Percentil 95 del ancho QRS por grupo etario (referencia aproximada tipo
+   Davignon; valores de demo, no reemplazan tablas clínicas) */
+export const P95_QRS_EDAD: Record<ClaveEdad, number> = {
+  lactante: 80,
+  preescolar: 85,
+  escolarMenor: 90,
+  escolarMayor: 95,
+  adolescente: 100,
+  desconocida: 120,
+};
+
+/* Descripción de una línea por clase (tooltip del panel de clasificación) */
+export const DESC_CLASE: Record<Clase, string> = {
+  Sinusal:
+    "Ritmo sinusal normal: origen en el nodo sinusal y FC dentro del rango etario.",
+  SVT:
+    "Taquicardia supraventricular: FC alta con QRS estrecho. En pediatría se confunde estructuralmente con taquicardia sinusal (fiebre, llanto, ejercicio): RF-05.",
+  VT:
+    "Taquicardia ventricular: FC alta con QRS ancho. Soporte escaso en el corpus de desarrollo.",
+  Paced:
+    "Ritmo estimulado por marcapasos: espícula de estimulación antes de cada QRS.",
+  Otro:
+    "No determinado: ritmo irregular o fuera del alcance del clasificador de demostración.",
+};
 
 export interface ResultadoClasificacion {
   clase: Clase;
   probs: Record<Clase, number>;
-  advertencias: string[];
+  /** Margen top1 − top2 entre las dos clases más probables (0–1). */
+  margen: number;
+  advertencias: Advertencia[];
   /** Puntajes brutos por clase antes de la normalización. */
   puntajes: Record<Clase, number>;
   /** Desglose auditable: cada regla aplicada y su efecto sobre los puntajes. */
@@ -264,13 +396,27 @@ export function clasificar(ctx: ContextoClasificacion): ResultadoClasificacion {
           efecto: "Sin puntaje: «Otro» con certeza uniforme de 20 %.",
         },
       ],
+      margen: 0,
       advertencias: [
-        "No se detectaron suficientes latidos en el tramo: revise la calidad o el formato de la señal.",
+        {
+          id: "sin-latidos",
+          severidad: "critico",
+          texto:
+            "No se detectaron suficientes latidos en el tramo (menos de 3 intervalos RR válidos).",
+          accion:
+            "Revise la calidad o el formato de la señal y vuelva a cargar el registro.",
+        },
       ],
     };
   }
   const rango = RANGO_EDAD[ctx.edad] || RANGO_EDAD.desconocida;
-  const adv: string[] = [];
+  const adv: Advertencia[] = [];
+  const agregar = (
+    severidad: Severidad,
+    id: string,
+    texto: string,
+    accion: string,
+  ) => adv.push({ id, severidad, texto, accion });
   const pasos: PasoAuditoria[] = [];
   const paso = (
     criterio: string,
@@ -343,8 +489,11 @@ export function clasificar(ctx: ContextoClasificacion): ResultadoClasificacion {
     );
   } else if (hr < rango.lo) {
     s.Otro += 0.7;
-    adv.push(
-      `FC bajo el rango esperado para la edad indicada (${rango.lo}–${rango.hi} lpm): ${fmt(hr, 0)} lpm (bradicardia relativa).`,
+    agregar(
+      hr < rango.lo - 15 ? "critico" : "advertencia",
+      "fc-baja",
+      `FC bajo el rango esperado para «${rango.label}» (${rango.lo}–${rango.hi} lpm): ${fmt(hr, 0)} lpm (bradicardia relativa).`,
+      "Verifique que la edad indicada sea correcta y vuelva a analizar; si persiste, confirme con cardiólogo.",
     );
     paso(
       "FC vs. rango esperado (edad)",
@@ -354,8 +503,11 @@ export function clasificar(ctx: ContextoClasificacion): ResultadoClasificacion {
     );
   } else if (hr <= rango.hi + 15) {
     s.Otro += 0.5;
-    adv.push(
-      `FC sobre el rango esperado para la edad indicada (${rango.lo}–${rango.hi} lpm): ${fmt(hr, 0)} lpm.`,
+    agregar(
+      "advertencia",
+      "fc-alta",
+      `FC sobre el rango esperado para «${rango.label}» (${rango.lo}–${rango.hi} lpm): ${fmt(hr, 0)} lpm.`,
+      "Verifique la edad indicada y el estado del paciente (fiebre, llanto o ejercicio elevan la FC).",
     );
     paso(
       "FC vs. rango esperado (edad)",
@@ -365,8 +517,11 @@ export function clasificar(ctx: ContextoClasificacion): ResultadoClasificacion {
     );
   } else {
     s.SVT += 0.5;
-    adv.push(
-      `FC sobre el rango esperado para la edad indicada (${rango.lo}–${rango.hi} lpm): ${fmt(hr, 0)} lpm (taquicardia).`,
+    agregar(
+      "critico",
+      "fc-alta",
+      `FC sobre el rango esperado para «${rango.label}» (${rango.lo}–${rango.hi} lpm): ${fmt(hr, 0)} lpm (taquicardia).`,
+      "FC muy elevada para la edad: confirme con cardiólogo; en pediatría la SVT puede confundirse con taquicardia sinusal.",
     );
     paso(
       "FC vs. rango esperado (edad)",
@@ -390,8 +545,11 @@ export function clasificar(ctx: ContextoClasificacion): ResultadoClasificacion {
   /* Irregularidad marcada: fuera del alcance del modelo */
   if (ctx.cv > 0.12) {
     s.Otro += 0.7;
-    adv.push(
+    agregar(
+      "advertencia",
+      "ritmo-irregular",
       "Ritmo irregular (variabilidad de RR alta): los ritmos irregulares están fuera del alcance del modelo.",
+      "El resultado «Otro» requiere evaluación experta de la tira completa.",
     );
     paso(
       "Regularidad del ritmo (CV de RR)",
@@ -401,9 +559,6 @@ export function clasificar(ctx: ContextoClasificacion): ResultadoClasificacion {
     );
   }
   if (ctx.n < 6) {
-    adv.push(
-      `Pocos latidos en el tramo (${ctx.n} intervalos RR): resultado poco confiable.`,
-    );
     paso(
       "Latidos detectados",
       `${ctx.n} intervalos RR`,
@@ -452,15 +607,122 @@ export function clasificar(ctx: ContextoClasificacion): ResultadoClasificacion {
     }
   }
 
+  /* margen top1 − top2 y motor de reglas de advertencia */
+  const ordenadas = CLASES.map((k) => ({ k, p: probs[k] })).sort((a, b) => b.p - a.p);
+  const margen = ordenadas[0].p - (ordenadas[1]?.p ?? 0);
+  const advertencias = ordenarAdvertencias([
+    ...adv,
+    ...evaluarReglas(ctx, clase, probs, margen),
+  ]);
+  return { clase, probs, margen, puntajes: s, pasos, advertencias };
+}
+
+/**
+ * Reglas automáticas posteriores a la clasificación: confianza y
+ * margen, latidos suficientes, calidad de señal, QRS vs percentil
+ * etario, marcapasos dudoso, validez HRV y soporte de la clase.
+ */
+function evaluarReglas(
+  ctx: ContextoClasificacion,
+  clase: Clase,
+  probs: Record<Clase, number>,
+  margen: number,
+): Advertencia[] {
+  const out: Advertencia[] = [];
+  const top1 = probs[clase];
+  if (top1 < CONFIANZA_MIN || margen < MARGEN_INCIERTO) {
+    out.push({
+      id: "confianza-baja",
+      severidad: "advertencia",
+      texto: `Clasificación incierta: certeza top-1 ${fmt(Math.round(top1 * 100), 0)} % y margen sobre la segunda clase ${fmt(Math.round(margen * 100), 0)} pts.`,
+      accion:
+        "Repita el análisis con otra ventana del registro o revise la calidad de la señal antes de interpretar el ritmo.",
+    });
+  }
+  if (ctx.n < 6) {
+    out.push({
+      id: "latidos-insuficientes",
+      severidad: "advertencia",
+      texto: `Pocos latidos en el tramo (${ctx.n} intervalos RR): resultado poco confiable.`,
+      accion:
+        "Cargue un tramo con más latidos o revise la detección de picos R en la tira.",
+    });
+  }
+  if (ctx.sqi.puntaje < 0.4) {
+    const causas: string[] = [];
+    if (ctx.sqi.plano > 0.01) causas.push("tramos planos (posible electrodo suelto)");
+    if (ctx.sqi.deambuloBase > 0.5) causas.push("deambulo de línea base");
+    if (ctx.sqi.ruidoAltaFrec > 0.01) {
+      causas.push(
+        `ruido de alta frecuencia en ${fmt(ctx.sqi.ruidoAltaFrec * 100, 1)} % de las muestras`,
+      );
+    }
+    out.push({
+      id: "calidad-senal",
+      severidad: ctx.sqi.puntaje < 0.2 ? "critico" : "advertencia",
+      texto: `Calidad de señal baja (SQI ${fmt(Math.round(ctx.sqi.puntaje * 100), 0)} %): ${causas.join("; ") || "criterios de ruido no cumplidos"}.`,
+      accion:
+        "Verifique el contacto de los electrodos y la derivación seleccionada; prefiera la derivación II.",
+    });
+  }
+  const p95 = P95_QRS_EDAD[ctx.edad] ?? P95_QRS_EDAD.desconocida;
+  if (ctx.anchoQRS != null && ctx.anchoQRS > p95) {
+    out.push({
+      id: "qrs-ancho-edad",
+      severidad: "advertencia",
+      texto: `Ancho QRS medio ${fmt(ctx.anchoQRS, 0)} ms, sobre el percentil 95 etario (${p95} ms para «${RANGO_EDAD[ctx.edad].label}»).`,
+      accion:
+        "Confirme la morfología con cardiólogo: QRS ancho puede indicar bloqueo de rama o taquicardia ventricular.",
+    });
+  }
+  if (ctx.espiculas === true && clase !== "Paced") {
+    out.push({
+      id: "marcapasos-dudoso",
+      severidad: "advertencia",
+      texto:
+        "Espículas de estimulación detectadas, pero la clase sugerida no es Paced.",
+      accion:
+        "Revise la tira: las espículas pueden ser artefato o el ritmo estimulado puede quedar oculto tras otra clase.",
+    });
+  }
+  out.push({
+    id: "hrv-ventana-corta",
+    severidad: "info",
+    texto:
+      "SDNN, RMSSD y pNN50 provienen de una ventana de 10 s: son indicativos del tramo, no HRV clínica válida (los estándares requieren ≥5 min).",
+    accion:
+      "Interprete la variabilidad solo como referencia cualitativa del tramo analizado.",
+  });
   if (clase === "VT") {
-    adv.push("La clase VT tiene soporte escaso en el corpus de desarrollo (92 casos).");
+    out.push({
+      id: "soporte-vt",
+      severidad: "info",
+      texto:
+        "La clase VT tiene soporte escaso en el corpus de desarrollo (92 casos).",
+      accion: "Trate el resultado como hipótesis preliminar.",
+    });
   }
   if (clase === "Paced") {
-    adv.push("La clase Paced tiene muy pocos casos en el corpus (22 registros).");
+    out.push({
+      id: "soporte-paced",
+      severidad: "info",
+      texto:
+        "La clase Paced tiene muy pocos casos en el corpus (22 registros).",
+      accion: "Trate el resultado como hipótesis preliminar.",
+    });
   }
-  if (mejor < 0.5) {
-    adv.push("Diferencia débil entre clases: repita con otra ventana o revise la calidad de la señal.");
-  }
+  return out;
+}
 
-  return { clase, probs, puntajes: s, pasos, advertencias: adv };
+/* Ordena por severidad (crítico primero) y elimina ids repetidos. */
+function ordenarAdvertencias(lista: Advertencia[]): Advertencia[] {
+  const vistas = new Set<string>();
+  const unicas = lista.filter((a) => {
+    if (vistas.has(a.id)) return false;
+    vistas.add(a.id);
+    return true;
+  });
+  return unicas.sort(
+    (a, b) => ORDEN_SEVERIDAD[a.severidad] - ORDEN_SEVERIDAD[b.severidad],
+  );
 }

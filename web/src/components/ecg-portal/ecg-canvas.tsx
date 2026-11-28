@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { fmt } from "@/lib/ecg/signal";
 
 /* ============================================================
    Visor de señal ECG en canvas con la visual de la app del
@@ -29,6 +30,8 @@ function colorBrand(): string {
 export function EcgCanvas({ senal, fs, picos, altura = 250 }: Props) {
   const contenedorRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const geoRef = useRef<{ lo: number; hi: number; n: number; w: number; h: number } | null>(null);
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -126,6 +129,43 @@ export function EcgCanvas({ senal, fs, picos, altura = 250 }: Props) {
         ctx.strokeStyle = brand;
         ctx.stroke();
       }
+
+      /* guardar geometría para el hover (posición y escala) */
+      geoRef.current = { lo, hi, n, w, h };
+
+      /* capa de hover: guía vertical + punto resaltado + pico R cercano */
+      if (hoverIdx != null && hoverIdx >= 0 && hoverIdx < n) {
+        const xh = (hoverIdx / Math.max(1, n - 1)) * w;
+        const yh = y(senal[hoverIdx]);
+        ctx.save();
+        ctx.setLineDash([3, 4]);
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = "rgba(18,22,38,0.35)";
+        ctx.beginPath();
+        ctx.moveTo(xh + 0.5, 0);
+        ctx.lineTo(xh + 0.5, h);
+        ctx.stroke();
+        ctx.restore();
+        ctx.beginPath();
+        ctx.arc(xh, yh, 3.5, 0, Math.PI * 2);
+        ctx.fillStyle = brand;
+        ctx.fill();
+        /* si hay un pico R cerca del hover (≤14 px), resaltarlo con anillo */
+        const pxPorMuestra = w / Math.max(1, n - 1);
+        const cerca = picos.length
+          ? picos.reduce((mejor, p) =>
+              Math.abs(p - hoverIdx) < Math.abs(mejor - hoverIdx) ? p : mejor,
+            picos[0])
+          : null;
+        if (cerca != null && Math.abs(cerca - hoverIdx) * pxPorMuestra <= 14) {
+          const xp = (cerca / Math.max(1, n - 1)) * w;
+          ctx.beginPath();
+          ctx.arc(xp, y(senal[cerca]), 7, 0, Math.PI * 2);
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = brand;
+          ctx.stroke();
+        }
+      }
     };
 
     dibujar();
@@ -133,17 +173,89 @@ export function EcgCanvas({ senal, fs, picos, altura = 250 }: Props) {
     const observer = new ResizeObserver(() => dibujar());
     observer.observe(contenedor);
     return () => observer.disconnect();
-  }, [senal, fs, picos, altura]);
+  }, [senal, fs, picos, altura, hoverIdx]);
+
+  /* ---------- interacción hover + teclado ---------- */
+  const moverHover = (clientX: number, el: HTMLCanvasElement) => {
+    const geo = geoRef.current;
+    if (!geo) return;
+    const rect = el.getBoundingClientRect();
+    const relX = (clientX - rect.left) / Math.max(1, rect.width);
+    setHoverIdx(
+      Math.min(geo.n - 1, Math.max(0, Math.round(relX * (geo.n - 1)))),
+    );
+  };
+
+  const onTecla = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    const geo = geoRef.current;
+    if (!geo) return;
+    const paso = Math.max(1, Math.round(geo.n / 200));
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      setHoverIdx((h) => Math.min(geo.n - 1, (h ?? 0) + paso));
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      setHoverIdx((h) => Math.max(0, (h ?? 0) - paso));
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      setHoverIdx(0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      setHoverIdx(geo.n - 1);
+    } else if (e.key === "Escape") {
+      setHoverIdx(null);
+    }
+  };
+
+  /* etiqueta del hover: tiempo y RR del pico R más cercano alcanzable */
+  const etiquetaHover = (() => {
+    if (hoverIdx == null) return null;
+    const picosCercanos = picos
+      .map((p) => ({ p, d: Math.abs(p - hoverIdx) }))
+      .sort((a, b) => a.d - b.d);
+    const pico = picosCercanos[0];
+    const rr =
+      pico && pico.d * (1000 / fs) < 200
+        ? (() => {
+            const i = picos.indexOf(pico.p);
+            return i > 0
+              ? fmt((pico.p - picos[i - 1]) * (1000 / fs), 0)
+              : null;
+          })()
+        : null;
+    return { t: `t = ${fmt(hoverIdx / fs, 2)} s`, rr };
+  })();
 
   return (
-    <div ref={contenedorRef} className="w-full">
+    <div ref={contenedorRef} className="relative w-full">
       <canvas
         ref={canvasRef}
         role="img"
-        aria-label="Gráfico de la señal ECG cargada con los picos R detectados"
+        aria-label="Gráfico de la señal ECG cargada con los picos R detectados. Use las flechas del teclado para explorar la señal."
         style={{ height: altura }}
-        className="w-full"
+        className="w-full cursor-crosshair focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--sem-senal)]"
+        tabIndex={0}
+        onMouseMove={(e) => moverHover(e.clientX, e.currentTarget)}
+        onMouseLeave={() => setHoverIdx(null)}
+        onFocus={() => setHoverIdx((h) => h ?? Math.round((senal.length - 1) / 2))}
+        onBlur={() => setHoverIdx(null)}
+        onKeyDown={onTecla}
       />
+      {etiquetaHover ? (
+        <div
+          className="pointer-events-none absolute top-1 z-10 flex -translate-x-1/2 items-center gap-1.5 rounded-md border border-neutral-200/80 bg-white px-1.5 py-0.5 font-mono text-[9.5px] font-medium text-neutral-600 shadow-sm"
+          style={{
+            left: `${(hoverIdx! / Math.max(1, senal.length - 1)) * 100}%`,
+          }}
+        >
+          {etiquetaHover.t}
+          {etiquetaHover.rr ? (
+            <span className="font-semibold text-sem-senal">
+              RR {etiquetaHover.rr} ms
+            </span>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }
