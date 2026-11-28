@@ -11,13 +11,24 @@ import type {
   PeticionLectura,
   ResultadoLectura,
   ErrorLectura,
+  InspectorLead,
 } from "./wfdb-worker";
 
 export type { ResultadoLectura };
 
+/** Datos del inspector diferido de una derivación restante. */
+export interface InspectorFusion {
+  idx: number;
+  metricas: InspectorLead["metricas"];
+  espectros: InspectorLead["espectros"];
+}
+
 export interface LectorWfdb {
   leer: (
     peticion: Omit<PeticionLectura, "id">,
+    /** Se invoca con cada inspector que el worker calcula en segundo
+        plano tras la respuesta principal (uno por derivación restante). */
+    alInspector?: (insp: InspectorFusion) => void,
   ) => Promise<ResultadoLectura>;
 }
 
@@ -34,12 +45,27 @@ export function obtenerLectorWfdb(): LectorWfdb | null {
     let secuencia = 0;
     const pendientes = new Map<
       number,
-      { resolve: (r: ResultadoLectura) => void; reject: (e: Error) => void }
+      {
+        resolve: (r: ResultadoLectura) => void;
+        reject: (e: Error) => void;
+        alInspector?: (insp: InspectorFusion) => void;
+      }
     >();
     worker.onmessage = (
-      evento: MessageEvent<ResultadoLectura | ErrorLectura>,
+      evento: MessageEvent<ResultadoLectura | ErrorLectura | InspectorLead>,
     ) => {
       const respuesta = evento.data;
+      if ("tipo" in respuesta) {
+        /* InspectorLead: inspector diferido de una derivación restante */
+        pendientes
+          .get(respuesta.id)
+          ?.alInspector?.({
+            idx: respuesta.idx,
+            metricas: respuesta.metricas,
+            espectros: respuesta.espectros,
+          });
+        return;
+      }
       const pendiente = pendientes.get(respuesta.id);
       if (!pendiente) return;
       pendientes.delete(respuesta.id);
@@ -58,11 +84,11 @@ export function obtenerLectorWfdb(): LectorWfdb | null {
       pendientes.clear();
     };
     lector = {
-      leer: (peticion) => {
+      leer: (peticion, alInspector) => {
         const { promise, resolve, reject } =
           Promise.withResolvers<ResultadoLectura>();
         const id = ++secuencia;
-        pendientes.set(id, { resolve, reject });
+        pendientes.set(id, { resolve, reject, alInspector });
         worker.postMessage({ ...peticion, id });
         return promise;
       },

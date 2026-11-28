@@ -788,12 +788,29 @@ export function EcgAnalyzer() {
       if (lector) {
         /* lectura, decodificación y DSP fuera del hilo principal: la UI
            sigue respondiendo aunque el registro sea enorme */
-        const r = await lector.leer({
-          heaTexto: textoHeader,
-          dats,
-          ventanaSegundos: MAX_SEG,
-          margenSegundos: 2,
-        });
+        let registroNuevo: RegistroWfdb | null = null;
+        const r = await lector.leer(
+          {
+            heaTexto: textoHeader,
+            dats,
+            ventanaSegundos: MAX_SEG,
+            margenSegundos: 2,
+          },
+          (insp) => {
+            /* inspectores de las derivaciones restantes, calculados en
+               segundo plano por el worker: se fusionan en la caché del
+               registro activo; si ya se cargó otro, se descartan */
+            const actual = registroRef.current;
+            if (actual && registroNuevo && actual.registro === registroNuevo) {
+              const tira = actual.tiras.get(insp.idx);
+              if (tira) {
+                tira.metricas = insp.metricas;
+                tira.espectros = insp.espectros;
+              }
+            }
+          },
+        );
+        registroNuevo = r.registro;
         aplicarRegistroCargado(r.registro, fuente, {
           tiras: r.tiras,
           crudas: r.crudas,
