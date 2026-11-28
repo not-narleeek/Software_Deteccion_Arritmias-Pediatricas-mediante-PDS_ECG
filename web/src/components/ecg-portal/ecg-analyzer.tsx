@@ -122,7 +122,7 @@ interface EstadoSenal {
   registroNombre: string;
   derivacion: string;
   aviso: string;
-  /** Todas las derivaciones del registro (anexo de tiras del PDF). */
+  /** Todas las derivaciones del registro. */
   leads: TiraLead[];
   /** Notas de validación WFDB (longitudes declaradas, nº derivaciones). */
   validacion: string[];
@@ -728,7 +728,6 @@ export function EcgAnalyzer() {
         senal: estado.senal,
         picos: estado.picos,
         hashTramo: hashEstado ?? undefined,
-        senalPorLead: estado.leads,
         fechaStr: new Date().toLocaleString("es-CL"),
       });
     } catch (e) {
@@ -1917,7 +1916,6 @@ export function EcgAnalyzer() {
                         picos={estado?.picos}
                         hashTramo={hashEstado ?? undefined}
                         esDemo={demoCargado != null}
-                        senalPorLead={estado?.leads}
                       />
                       {/* descarga dual (PDF + JSON) y resumen para telemedicina */}
                       <div className="flex flex-wrap gap-2">

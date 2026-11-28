@@ -36,11 +36,6 @@ interface Props {
   hashTramo?: string;
   /** True si el registro es un caso demo (sello en el PDF). */
   esDemo?: boolean;
-  /** Tiras de contexto por derivación para el anexo del PDF. */
-  senalPorLead?: {
-    nombre: string;
-    senal: Float32Array;
-    picos: number[];
   }[];
 }
 
@@ -54,7 +49,6 @@ export function PreviaReportePdf({
   picos,
   hashTramo,
   esDemo,
-  senalPorLead,
 }: Props) {
   const [previa, setPrevia] = useState<ReportePreviaPdf | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -74,7 +68,6 @@ export function PreviaReportePdf({
       picos,
       hashTramo,
       esDemo,
-      senalPorLead,
       fechaStr: new Date().toLocaleString("es-CL"),
     })
       .then((r) => {
