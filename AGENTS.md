@@ -35,7 +35,7 @@ uv run jupyter lab                       # notebooks
 | `ops/` | Operación GPU: `checks/` (preflight/validación por fase), `scripts/`, `supervisor/` |
 | `docs/` | Documentación viva — ver abajo |
 | `notebooks/` | Drivers de Colab (`05_dl_colab.ipynb`, …) |
-|`web/`|Portal de demo en **Next.js 16** (React 19 + Tailwind + shadcn/ui, gestor **bun**); acepta registros **WFDB** (`.hea` + `.dat`) y ejecuta el análisis en el navegador. Desarrollo: `bun run dev` (puerto 3000); producción: `bun run build && bun run start`|
+|`web/`|Portal de demo en **Next.js 16** (React 19 + Tailwind + shadcn/ui, gestor **bun**); acepta registros **WFDB** (`.hea` + `.dat`) y ejecuta el análisis en el navegador. Desarrollo: `bun run dev` (puerto 3000; abre el navegador en la web de presentación `/`); producción: `bun run build && bun run start` (idem)|
 | `contrib/` | Paquetes aislados de inferencia para el equipo |
 | `data/` | Corpus ZZU (~12 GB) — **nunca en git**, solo local (`.gitignore`) |
 
