@@ -61,7 +61,7 @@ function parsearLineaRegistro(linea: string): LineaRegistro {
   if (!Number.isFinite(fs) || fs <= 0) {
     error(`Frecuencia de muestreo inválida en el .hea: "${tok[2]}".`);
   }
-  let nMuestras = parseInt(tok[3], 10);
+  let nMuestras: number | null = parseInt(tok[3], 10);
   if (!Number.isFinite(nMuestras) || nMuestras <= 0) nMuestras = null; // ausente → derivar del .dat
   return { nombre: tok[0], nSenales: parseInt(tok[1], 10), fs, nMuestras };
 }
@@ -80,7 +80,7 @@ interface LineaSenal {
   adcRes: number | null;
   adcZero: number | null;
   ganancia: number;
-  base: number | null;
+  base: number;
   unidades: string;
   nombre: string;
 }
@@ -160,10 +160,9 @@ function parsearLineaSenal(linea: string, nombreRegistro: string): LineaSenal {
     else if (pos === 1 && sig.adcZero === null) sig.adcZero = v;
     pos++;
   }
-  if (sig.base === null) sig.base = sig.adcZero !== null ? sig.adcZero : 0;
-
   if (!sig.archivo) sig.archivo = `${nombreRegistro}.dat`;
-  return sig as LineaSenal;
+  /* base ausente → adc_zero → 0 (regla wfdb); LineaSenal.base nunca es null */
+  return { ...sig, base: sig.base ?? sig.adcZero ?? 0 } as LineaSenal;
 }
 
 /* ---------- decodificación por formato (idéntica a wfdb-python) ----------

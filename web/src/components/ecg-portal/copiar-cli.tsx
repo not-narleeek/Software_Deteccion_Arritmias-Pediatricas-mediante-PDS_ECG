@@ -7,7 +7,7 @@ import { Check, Copy } from "lucide-react";
    Con feedback visual de 2 s tras copiar. */
 export function CopiarCli({ comandos }: { comandos: string }) {
   const [copiado, setCopiado] = useState(false);
-  const timer = useRef<number | undefined>(undefined);
+  const timer = useRef<NodeJS.Timeout | undefined>(undefined);
 
   useEffect(
     () => () => {
