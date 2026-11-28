@@ -1,0 +1,17 @@
+{
+  "temperatura": 1.5031095402153927,
+  "regla": "distribución final = distribución del especialista decidor de la cascada F22 (gate F20 si el gate se aplica, morfología en caso contrario), escalada con temperature scaling ajustado por NLL en val",
+  "ajustada_en": "val del split activo F20 (5.646 ventanas)",
+  "nll_val": null,
+  "fecha": "2026-11-28T14:57:52-03:00",
+  "congelado": true,
+  "autorizacion": "Evaluación final autorizada por el equipo el 2026-11-28 (jefe de proyecto; decisión \"test_f22\" en bitácora de la sesión). El test se consulta una única vez y los umbrales se congelan antes de la consulta.",
+  "reproduccion_val": {
+    "macro": 0.6125788700946059,
+    "Sinusal": 0.6217765042979942,
+    "SVT": 0.5384615384615384,
+    "VT": 0.4857142857142857,
+    "Paced": 0.7368421052631579,
+    "Otro": 0.6800999167360533
+  }
+}
