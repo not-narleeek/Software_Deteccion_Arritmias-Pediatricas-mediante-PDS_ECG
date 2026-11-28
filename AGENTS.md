@@ -76,9 +76,12 @@ uv run jupyter lab                       # notebooks
 7. **`web/` = app Next.js**: desarrollo con `bun run dev` (puerto 3000) desde
    `web/`; el lector WFDB propio (`web/src/lib/ecg/wfdb.ts`, semántica
    idéntica a wfdb-python) acepta registros `.hea` + `.dat`, nunca CSV. Todo
-   el análisis corre en el navegador. Su clasificación es **heurística y
-   académica** — no presentarla nunca como el modelo F22 ni como dispositivo
-   médico. `node_modules/` y `.next/` nunca al historial de git.
+   el análisis corre en el navegador. Con el modelo cargado
+   (`web/public/modelos/*.onnx`, ADR 0005) la salida es la **cascada real
+   F22** rotulada como tal; sin modelo, fallback **heurístico y académico**
+   rotulado «no es F22» — nunca presentar el heurístico como el modelo F22,
+   y el aviso de uso académico/no certificado en ambos modos.
+   `node_modules/` y `.next/` nunca al historial de git.
 
 ## Verificación (mínimo antes de considerar algo listo)
 

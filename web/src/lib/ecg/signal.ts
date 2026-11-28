@@ -366,6 +366,11 @@ export interface ResultadoClasificacion {
   puntajes: Record<Clase, number>;
   /** Desglose auditable: cada regla aplicada y su efecto sobre los puntajes. */
   pasos: PasoAuditoria[];
+  /** Motor que produjo el resultado: la cascada F22 real (ADR 0005) o el
+      heurístico didáctico (fallback). Ausente = heurístico (compatibilidad). */
+  motor?: "f22" | "heuristico";
+  /** Etiqueta de trazabilidad del motor (versión y calibración). */
+  motorDetalle?: string;
 }
 
 /** Un paso del desglose auditable del diagnóstico. */

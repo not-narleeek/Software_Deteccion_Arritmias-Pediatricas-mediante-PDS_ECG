@@ -1,7 +1,33 @@
 # ADR 0005 — modelo F22 en el navegador vía ONNX (portal web)
 
-- Estado: propuesto
+- Estado: aceptada e implementada (2026-11-28, hito F24)
 - Fecha: 2026-11-27
+
+## Implementación (2026-11-28)
+
+- Exportación: `ops/scripts/exportar_f22_onnx.py` — valida SHA-256 de los
+  checkpoints del Release, exporta con opset 17 en forma espacial 2-D
+  `[1,12,1,5000]` (compatible WASM), verifica paridad ONNX vs PyTorch sobre
+  34 ventanas reales de validación (desvío máx 6,3e-07, 34/34 decisiones
+  iguales), escribe `web/public/modelos/*.onnx` + `f22_onnx.json` y
+  `contrib/carlos/f22_seed14/manifest_onnx.json`, y copia las variantes WASM
+  de onnxruntime-web a `web/public/modelos/ort/`. Los pesos no van a git.
+- Runtime: `onnxruntime-web` (WASM, 1 hilo) importado dinámicamente;
+  inferencia en el hilo principal (ventana única de 10 s ≈ instantánea);
+  fallback explícito al heurístico si el modelo no carga.
+- Features HF portadas 1:1 de `pacing.py` a TypeScript con paridad exacta
+  contra scipy (peor Δ 4,2e-17 sobre ventanas reales; estados iniciales
+  `sosfilt_zi` y extensión impar idénticos).
+- UI honesta: badge «Modelo F22 (cascada real · 100 % local) ·
+  f22-seed14-v1 · Brier 0.0893 (test F24) · T 1.503»; el fallback muestra el
+  rótulo «Motor heurístico (demo) · no es F22». Reportes PDF/JSON declaran
+  el motor usado. Brier del badge = evaluación única en test (F24).
+- Verificación en navegador: registro real ZZU `P05281_E01` (paciente Paced
+  de validación) → **Paced 94,2 %** vía gate F20; demo sintética funciona
+  con rótulo correcto. Despliegue local: tras `bun run build` + export,
+  sincronizar `web/public/modelos` en `web/.next/standalone/public/` (el
+  standalone sirve la copia del build).
+
 
 ## Contexto
 

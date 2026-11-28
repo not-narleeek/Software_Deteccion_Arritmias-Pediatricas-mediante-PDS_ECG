@@ -468,7 +468,9 @@ export function armarPdf(
   /* ===== 3 · desglose auditable ===== */
   seccion("3. Desglose auditable del diagnóstico");
   t(
-    "Cada regla del clasificador heurístico, el valor observado en el tramo y su efecto sobre los puntajes brutos de las cinco clases.",
+    d.res.motor === "f22"
+      ? "Detalle de la cascada F22 aplicada (red morfológica, gate Paced, temperatura y calibración de referencia) sobre la ventana analizada."
+      : "Cada regla del clasificador heurístico, el valor observado en el tramo y su efecto sobre los puntajes brutos de las cinco clases.",
     MARGEN,
     y,
     8.5,
@@ -628,7 +630,9 @@ export function armarPdf(
     y += 6;
   }
   const aviso =
-    "AVISO: herramienta de demostración académica del proyecto TICS-II-2026-ECG-PED. No es un dispositivo médico: no diagnostica ni reemplaza el juicio profesional. La clasificación es heurística y didáctica; no corresponde al modelo F22 del proyecto.";
+    d.res.motor === "f22"
+      ? "AVISO: herramienta de demostración académica del proyecto TICS-II-2026-ECG-PED. No es un dispositivo médico: no diagnostica ni reemplaza el juicio profesional. Salida de la cascada real F22 (f22-seed14-v1) ejecutada localmente; certeza calibrada (Brier 0,0893 en test F24). Uso de investigación, sin certificación clínica."
+      : "AVISO: herramienta de demostración académica del proyecto TICS-II-2026-ECG-PED. No es un dispositivo médico: no diagnostica ni reemplaza el juicio profesional. La clasificación es heurística y didáctica; no corresponde al modelo F22 del proyecto.";
   const lineasAviso = doc.splitTextToSize(limpiar(aviso), ANCHO - 6);
   const altoAviso = lineasAviso.length * 3.8 + 4;
   nuevoRenglon(altoAviso + 2);

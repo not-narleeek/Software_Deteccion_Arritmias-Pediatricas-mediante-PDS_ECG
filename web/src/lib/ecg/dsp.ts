@@ -196,7 +196,7 @@ function filtrarFaseCero(
 
 /** Remuestrea a fsDestino: anti-alias Butterworth 4 antes de decimar e
     interpolación lineal entre muestras. */
-function remuestrear(
+export function remuestrear(
   x: Float64Array,
   fsOrigen: number,
   fsDestino: number,

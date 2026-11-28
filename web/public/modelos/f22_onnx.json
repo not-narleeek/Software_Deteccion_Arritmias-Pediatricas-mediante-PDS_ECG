@@ -1,0 +1,30 @@
+{
+  "version": "f22-seed14-v1",
+  "opset": 17,
+  "forma_entrada": [
+    1,
+    12,
+    1,
+    5000
+  ],
+  "artefactos": [
+    {
+      "checkpoint": "f22_morfologia_seed14.pt",
+      "checkpoint_sha256": "2bd39fed1d73f2c339d894c47b9aa95859d7470fb227109577884861f69c5633",
+      "onnx": "f22_morfologia.onnx",
+      "onnx_sha256": "5f3fe51850f87824d2e22d623c7638fa4c76975e79a035d0d39d034cd1aecf36"
+    },
+    {
+      "checkpoint": "f20_gate_paced_seed14.pt",
+      "checkpoint_sha256": "98599ed7376fa2abeeee23afadfab88824297cf64a19473738c1136bd6e9759b",
+      "onnx": "f22_gate_paced.onnx",
+      "onnx_sha256": "52441543888a61a769f877518a53f8939880749036346ea36c8713f7acd32782"
+    }
+  ],
+  "paridad": {
+    "ventanas": 34,
+    "desvio_max": 6.258487701416016e-07,
+    "decisiones_iguales": 34,
+    "tolerancia": 0.0001
+  }
+}

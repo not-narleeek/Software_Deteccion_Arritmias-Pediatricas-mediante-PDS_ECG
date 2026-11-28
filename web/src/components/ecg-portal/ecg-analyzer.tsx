@@ -65,10 +65,19 @@ import {
   CLASES_BARRA,
   RANGO_EDAD,
   fmt,
+  type Clase,
   type ClaveEdad,
   type ContextoClasificacion,
   type ResultadoClasificacion,
 } from "@/lib/ecg/signal";
+import {
+  BRIER_TEST_F24,
+  TEMPERATURA_F22,
+  VERSION_F22,
+  cargarF22,
+  predecirF22,
+  type PrediccionF22,
+} from "@/lib/ecg/f22";
 import {
   hashTramo as calcularHashTramo,
   construirReporteJson,
@@ -366,6 +375,16 @@ export function EcgAnalyzer() {
     ctx: ContextoClasificacion;
   } | null>(null);
   const [error, setError] = useState<ErrorCarga | null>(null);
+  /* Motor F22 real (ADR 0005): carga perezosa del runtime ONNX al montar;
+     si falla (p. ej. .onnx no generado), queda el heurístico con aviso. */
+  const [motorF22, setMotorF22] = useState<"cargando" | "listo" | "fallo">(
+    "cargando",
+  );
+  const [errorF22, setErrorF22] = useState<string | null>(null);
+  /* resultados F22 por estado de señal (el modelo no depende de la edad) */
+  const resultadosF22 = useRef(
+    new WeakMap<EstadoSenal, ResultadoClasificacion>(),
+  );
   const [hashEstado, setHashEstado] = useState<string | null>(null);
   const [guardados, setGuardados] = useState<AnalisisGuardado[]>([]);
   const [copiado, setCopiado] = useState(false);
@@ -399,6 +418,19 @@ export function EcgAnalyzer() {
      y avisa en la zona de arrastre */
   const [cargandoRegistro, setCargandoRegistro] = useState(false);
   const cargaEnCurso = useRef(false);
+
+  /* carga del modelo F22 una sola vez al montar el analizador */
+  useEffect(() => {
+    let activo = true;
+    void cargarF22().then((r) => {
+      if (!activo) return;
+      setMotorF22(r.ok ? "listo" : "fallo");
+      if (!r.ok) setErrorF22(r.error);
+    });
+    return () => {
+      activo = false;
+    };
+  }, []);
   const [idxLead, setIdxLead] = useState(0);
   /* registro cargado + caché de tiras DSP por derivación: cada lead se
      preprocesa una sola vez (recarga o cambio de derivación = instantáneo) */
@@ -873,7 +905,123 @@ export function EcgAnalyzer() {
   /* ---------- clasificación, hash e historial ---------- */
   /* reusable: la vista «Registros» reabre análisis guardados con la
      misma función que el flujo normal */
-  const computarSobre = (e: EstadoSenal, edadClave: ClaveEdad) => {
+  /* traduce la salida de la cascada F22 al contrato del portal */
+  const resultadoDesdeF22 = (pred: PrediccionF22): ResultadoClasificacion => {
+    const orden = (Object.keys(pred.probs) as Clase[]).sort(
+      (a, b) => pred.probs[b] - pred.probs[a],
+    );
+    return {
+      clase: pred.clase,
+      probs: pred.probs,
+      puntajes: pred.probs,
+      margen:
+        orden.length >= 2
+          ? pred.probs[orden[0]] - pred.probs[orden[1]]
+          : 0,
+      motor: "f22",
+      motorDetalle: `${VERSION_F22} · Brier ${BRIER_TEST_F24} (test F24) · T ${TEMPERATURA_F22.toFixed(3)}`,
+      advertencias: [
+        {
+          id: "motor-f22",
+          severidad: "info",
+          texto: `Clasificación por la cascada real F22 (${VERSION_F22}) ejecutada 100 % local en el navegador.`,
+          accion:
+            "Uso académico de investigación; no es un dispositivo médico y no reemplaza el juicio profesional.",
+        },
+        {
+          id: "calibracion-f22",
+          severidad: "info",
+          texto: `Certeza = probabilidad de la clase decidida por la cascada, calibrada con temperature scaling (T = ${TEMPERATURA_F22.toFixed(3)}); Brier multiclase 0,0893 en la evaluación única de test (F24, 5.571 ventanas).`,
+          accion:
+            "Interpretar la certeza en el marco de un soporte de screening retrospectivo.",
+        },
+        ...(pred.proteccionVt
+          ? [
+              {
+                id: "proteccion-vt",
+                severidad: "info" as const,
+                texto:
+                  "El gate Paced resultó positivo y fue bloqueado por la prioridad VT de la cascada.",
+                accion: "La decisión final corresponde a la red morfológica.",
+              },
+            ]
+          : []),
+      ],
+      pasos: [
+        {
+          criterio: "Motor",
+          valor: `F22 (${VERSION_F22})`,
+          regla:
+            "Cascada real: ResNet-1D morfológica + gate Paced F20 con rama HF, ONNX vía onnxruntime-web (ADR 0005).",
+          efecto: "Salida del modelo de entrega, no del heurístico.",
+        },
+        {
+          criterio: "Entrada",
+          valor: "10 s @ 500 Hz · 12 derivaciones",
+          regla:
+            "Crudo sin filtrar; z-score por derivación con estadísticos de train; derivaciones ausentes en cero (F13).",
+          efecto: "Semántica idéntica al entrenamiento F15/F20/F22.",
+        },
+        {
+          criterio: "Red morfológica",
+          valor: `top ${pred.morfClase} (p = ${fmt(pred.morfProb[pred.morfClase], 3)})`,
+          regla:
+            "Softmax de la ResNet-1D; el gate Paced reemplaza la salida solo si predice Paced y la morfología no predice VT.",
+          efecto: pred.gateAplicado
+            ? "gate aplicado → Paced"
+            : pred.proteccionVt
+              ? "gate positivo bloqueado (prioridad VT)"
+              : "gate no positivo → decisión morfológica",
+        },
+        {
+          criterio: "Gate Paced (F20)",
+          valor: `p(Paced) = ${fmt(pred.gateProb.Paced, 4)}`,
+          regla:
+            "Especialista HF (espículas, energía 80–237,5 Hz, sincronía) calculado desde el ECG crudo.",
+          efecto: `probabilidad máx del gate = ${fmt(Math.max(...Object.values(pred.gateProb)), 3)}`,
+        },
+        {
+          criterio: "Temperatura",
+          valor: `T = ${TEMPERATURA_F22.toFixed(3)}`,
+          regla:
+            "Temperature scaling ajustado por NLL en validación y congelado antes de consultar test (protocolo D6/F24).",
+          efecto: "calibra la certeza reportada",
+        },
+        {
+          criterio: "Calibración de referencia",
+          valor: `Brier ${BRIER_TEST_F24}`,
+          regla:
+            "Brier multiclase medido en la evaluación única de test (F24, 5.571 ventanas; umbral del acta < 0,2).",
+          efecto: "KPI de calibración VERDE",
+        },
+      ],
+    };
+  };
+
+  /* inferencia F22 sobre el estado (cruda 12×5000 desde las etapas del
+     Inspector); null si el estado no trae señales crudas (historial) */
+  const ejecutarF22Sobre = async (
+    e: EstadoSenal,
+  ): Promise<ResultadoClasificacion | null> => {
+    const leads = e.leads as (TiraLead & { etapas?: EtapaSenal[] })[];
+    if (leads.some((l) => !l.etapas?.length)) return null;
+    const pred = await predecirF22({
+      leads: leads.map((l) => ({
+        nombre: l.nombre,
+        senal: l.etapas![0].senal,
+      })),
+      fsOriginal: e.fs,
+    });
+    const res = resultadoDesdeF22(pred);
+    resultadosF22.current.set(e, res);
+    return res;
+  };
+
+  const computarSobre = (
+    e: EstadoSenal,
+    edadClave: ClaveEdad,
+    resF22?: ResultadoClasificacion,
+  ) => {
     const met = metricas(e.rr);
     const ctx: ContextoClasificacion = {
       ...met,
@@ -883,7 +1031,11 @@ export function EcgAnalyzer() {
       edad: edadClave,
       sqi: calidadSenal(e.senal, e.fs, e.picos),
     };
-    return { res: clasificar(ctx), ctx };
+    /* F22 si se acaba de inferir o el estado ya lo tiene cacheado;
+       si no, heurístico */
+    const res =
+      resF22 ?? resultadosF22.current.get(e) ?? clasificar(ctx);
+    return { res, ctx };
   };
 
   const computar = () => (estado ? computarSobre(estado, edad) : null);
@@ -940,6 +1092,35 @@ export function EcgAnalyzer() {
       )
     : null;
 
+  /* persiste el análisis en el navegador (IndexedDB) para el
+     historial y la comparación entre sesiones */
+  const persistir = (est: EstadoSenal, res: ResultadoClasificacion) => {
+    void (async () => {
+      const hash =
+        hashEstado ??
+        (await calcularHashTramo(est.senal, est.fs, est.derivacion));
+      await guardarAnalisis({
+        creadoIso: new Date().toISOString(),
+        hash,
+        registroNombre: est.registroNombre,
+        derivacion: est.derivacion,
+        fs: est.fs,
+        duracionS: Math.round((est.senal.length / est.fs) * 100) / 100,
+        nPicos: est.picos.length,
+        nRR: est.rr.length,
+        nDerivaciones: est.leads.length,
+        fuente: est.fuente,
+        edadClave: edad,
+        clase: res.clase,
+        probs: res.probs,
+        margen: res.margen,
+        senal: est.senal,
+        picos: est.picos,
+      });
+      refrescarGuardados();
+    })();
+  };
+
   /* análisis con progreso por etapas visible; el paso al Reporte es
      manual, con el botón «Continuar al reporte» */
   const analizar = (objetivo?: EstadoSenal) => {
@@ -954,36 +1135,23 @@ export function EcgAnalyzer() {
         window.setTimeout(avanzar, 220);
         return;
       }
+      if (motorF22 === "listo") {
+        /* cascada real: inferencia local sobre la ventana cruda 12×5000 */
+        setProgreso("Ejecutando modelo F22…");
+        window.setTimeout(async () => {
+          const f22 = await ejecutarF22Sobre(est);
+          const r = computarSobre(est, edad, f22 ?? undefined);
+          setProgreso(null);
+          setResultado(r);
+          persistir(est, r.res);
+        }, 30);
+        return;
+      }
       const r = computarSobre(est, edad);
       setProgreso(null);
       if (!r) return;
       setResultado(r);
-      /* persiste el análisis en el navegador (IndexedDB) para el
-         historial y la comparación entre sesiones */
-      void (async () => {
-        const hash =
-          hashEstado ??
-          (await calcularHashTramo(est.senal, est.fs, est.derivacion));
-        await guardarAnalisis({
-          creadoIso: new Date().toISOString(),
-          hash,
-          registroNombre: est.registroNombre,
-          derivacion: est.derivacion,
-          fs: est.fs,
-          duracionS: Math.round((est.senal.length / est.fs) * 100) / 100,
-          nPicos: est.picos.length,
-          nRR: est.rr.length,
-          nDerivaciones: est.leads.length,
-          fuente: est.fuente,
-          edadClave: edad,
-          clase: r.res.clase,
-          probs: r.res.probs,
-          margen: r.res.margen,
-          senal: est.senal,
-          picos: est.picos,
-        });
-        refrescarGuardados();
-      })();
+      persistir(est, r.res);
       /* el usuario decide cuándo avanzar: el paso Analizar muestra
          el botón «Continuar al reporte» */
     };
@@ -2245,10 +2413,23 @@ export function EcgAnalyzer() {
                           </div>
                         </div>
                         <div className="flex items-center justify-between border-t border-neutral-100 px-3 py-1.5 text-[9px] text-neutral-400">
-                          Motor heurístico (demo)
-                          <span className="font-medium text-neutral-500">
-                            no es F22
-                          </span>
+                          {resultado.res.motor === "f22" ? (
+                            <>
+                              <span>
+                                Modelo F22 (cascada real · 100 % local)
+                              </span>
+                              <span className="font-medium text-neutral-500">
+                                {resultado.res.motorDetalle}
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              Motor heurístico (demo)
+                              <span className="font-medium text-neutral-500">
+                                no es F22
+                              </span>
+                            </>
+                          )}
                         </div>
                       </div>
                     ) : (
