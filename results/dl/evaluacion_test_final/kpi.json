@@ -1,0 +1,28 @@
+{
+  "se_sp": false,
+  "f1_por_clase": false,
+  "brier": true,
+  "nivel": "ventana",
+  "criterios": {
+    "se_sp": {
+      "umbral": "macro sensibilidad ≥ 0,85 y macro especificidad ≥ 0,85",
+      "macro_sensibilidad": 0.5311267025183743,
+      "macro_especificidad": 0.8760624793274434
+    },
+    "f1_por_clase": {
+      "umbral": "F1 ≥ 0,80 en Sinusal y SVT (enmienda del KPI aprobada por el experto, oct-2026; alcance v2.0 objetivo 5). VT y Paced se reportan como detectores binarios de caso de estudio.",
+      "f1_sinusal": 0.6222222222222222,
+      "f1_svt": 0.5052631578947369
+    },
+    "brier": {
+      "umbral": "Brier multiclase < 0,2 con temperature scaling (val)",
+      "valor": 0.08934419517193946
+    }
+  },
+  "protocolo": {
+    "modelo": "F22 seed 14 (release f22-seed14-v1)",
+    "split": "test ZZU por paciente, split activo F20 (inmutable)",
+    "consultas_test": 1,
+    "autorizacion": "Evaluación final autorizada por el equipo el 2026-11-28 (jefe de proyecto; decisión \"test_f22\" en bitácora de la sesión). El test se consulta una única vez y los umbrales se congelan antes de la consulta."
+  }
+}

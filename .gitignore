@@ -43,3 +43,5 @@ web/.next/
 web/dev.log
 web/server.log
 web/*.tsbuildinfo
+web/public/modelos/*.onnx
+web/public/modelos/ort/

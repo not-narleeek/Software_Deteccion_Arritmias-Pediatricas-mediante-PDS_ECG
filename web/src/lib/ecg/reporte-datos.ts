@@ -19,6 +19,7 @@ import {
   type ResultadoClasificacion,
 } from "./signal";
 import type { MetadatosRegistro } from "./reporte-pdf";
+import { VERSION_F22 } from "./f22";
 
 /** Versión del portal que genera los reportes (sigue a package.json). */
 export const VERSION_PORTAL = "1.0.0";
@@ -28,6 +29,16 @@ export const VERSION_MODELO = "clasificador-heuristico-demo-v1";
 
 const AVISO_EXPORT =
   "Demo académica — no es un dispositivo médico. Clasificación heurística de demostración; no corresponde al modelo F22 del proyecto.";
+
+/* con la cascada F22 cargada (ADR 0005) el reporte lo declara y mantiene
+   el aviso de uso académico sin certificación clínica */
+export const versionMotor = (res: ResultadoClasificacion): string =>
+  res.motor === "f22" ? VERSION_F22 : VERSION_MODELO;
+
+export const avisoExport = (res: ResultadoClasificacion): string =>
+  res.motor === "f22"
+    ? "Demo académica — no es un dispositivo médico. Salida de la cascada F22 (f22-seed14-v1) ejecutada localmente; certeza calibrada (Brier 0,0893 en test F24). Uso de investigación, sin certificación clínica."
+    : AVISO_EXPORT;
 
 /* ---------- hash de trazabilidad ---------- */
 
@@ -137,7 +148,7 @@ export function construirReporteJson(args: {
     esquema: "ecg-portal.analisis",
     versionEsquema: 2,
     versionPortal: VERSION_PORTAL,
-    versionModelo: VERSION_MODELO,
+    versionModelo: versionMotor(res),
     generadoIso: args.generadoIso ?? new Date().toISOString(),
     trazabilidad: {
       hashTramo: hash,
@@ -171,7 +182,7 @@ export function construirReporteJson(args: {
     },
     advertencias: res.advertencias,
     pasosAuditoria: res.pasos,
-    aviso: AVISO_EXPORT,
+    aviso: avisoExport(res),
   };
 }
 
@@ -222,7 +233,7 @@ export function resumenPlano(args: {
     lineas.push("Sin advertencias para este tramo.");
   }
   lineas.push(
-    `Hash del tramo: ${hash} · Motor: ${VERSION_MODELO} · ${new Date().toLocaleString("es-CL")}`,
+    `Hash del tramo: ${hash} · Motor: ${versionMotor(res)} · ${new Date().toLocaleString("es-CL")}`,
   );
   return lineas.join("\n");
 }

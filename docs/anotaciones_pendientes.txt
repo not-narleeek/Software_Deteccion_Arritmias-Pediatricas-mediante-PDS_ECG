@@ -157,6 +157,16 @@ Formato: [AP-n] tema | contexto | dónde se resuelve | estado
     Optuna dentro del tope del plan (<=100 trials + 5 semillas + 2
     ablaciones); decisiones B1-B4 y enmienda KPI siguen abiertas junto a
     AP-1/2/3.
+    DESENLACE (2026-11-28, F24): la campaña Optuna NO se ejecutó (desviación
+    documentada: F17–F23 fueron iteraciones manuales autorizadas ad hoc);
+    cómputo real en instancias Vast.ai, no Colab free (desviación del
+    alcance v2.0). Enmienda del KPI firmada (09-nov). Candidato F22 seed 14
+    evaluado UNA vez en test: macro F1 0,5098 · Brier 0,0893 VERDE · se_sp y
+    f1_por_clase ROJOS; reposicionamiento screening (opción c) respaldado.
+    Evidencia: results/dl/evaluacion_test_final/ y
+    docs/resultados_dl_f24_test_final.md. Propuesta de datos sintéticos
+    explorada y descartada para esta entrega (F18/F21 ya midieron su efecto);
+    queda como trabajo futuro con preentrenamiento externo real.
 
 
 [AP-15] PURGA COMPLETA DE LEIPZIG — PROYECTO ZZU-ONLY (2026-10-13)
