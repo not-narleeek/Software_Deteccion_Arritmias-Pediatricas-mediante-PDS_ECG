@@ -15,6 +15,10 @@ export interface LeadWfdb {
   fs: number;
   muestras: number;
   senal: Float32Array;
+  /** Ganancia ADC declarada en el .hea (unidades originales). */
+  ganancia: number;
+  /** Unidades originales declaradas en el .hea (p. ej. mV, uV). */
+  unidadesOrigen: string;
 }
 
 export interface RegistroWfdb {
@@ -336,6 +340,8 @@ export function leerRegistro(
         fs: rec.fs * mpp,
         muestras: fisica.length,
         senal: fisica,
+        ganancia: s.ganancia,
+        unidadesOrigen: s.unidades,
       };
     });
   }

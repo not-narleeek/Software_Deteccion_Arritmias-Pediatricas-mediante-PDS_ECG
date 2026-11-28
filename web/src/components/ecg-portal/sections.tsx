@@ -74,7 +74,7 @@ const PASOS = [
     num: "1",
     titulo: "Prepare el registro",
     texto:
-      "Un registro WFDB de 10 segundos del ECG de 12 derivaciones (idealmente 500 Hz, en mV): el encabezado .hea y sus muestras .dat.",
+      "Un registro WFDB de 10 segundos del ECG de 12 derivaciones (en mV): el encabezado .hea y sus muestras .dat. Cualquier frecuencia de muestreo sirve: se remuestrea a 500 Hz y se aplica la cadena DSP del proyecto antes de clasificar.",
   },
   {
     num: "2",

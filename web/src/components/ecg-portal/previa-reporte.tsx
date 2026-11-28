@@ -34,6 +34,8 @@ interface Props {
   picos?: number[];
   /** Hash de trazabilidad del tramo analizado. */
   hashTramo?: string;
+  /** True si el registro es un caso demo (sello en el PDF). */
+  esDemo?: boolean;
   /** Tiras de contexto por derivación para el anexo del PDF. */
   senalPorLead?: {
     nombre: string;
@@ -51,6 +53,7 @@ export function PreviaReportePdf({
   senal,
   picos,
   hashTramo,
+  esDemo,
   senalPorLead,
 }: Props) {
   const [previa, setPrevia] = useState<ReportePreviaPdf | null>(null);
@@ -70,6 +73,7 @@ export function PreviaReportePdf({
       senal,
       picos,
       hashTramo,
+      esDemo,
       senalPorLead,
       fechaStr: new Date().toLocaleString("es-CL"),
     })
@@ -89,7 +93,7 @@ export function PreviaReportePdf({
     return () => {
       vigente = false;
     };
-  }, [intento, res, ctx, fuente, edadClave, registro, senal, picos, hashTramo, senalPorLead]);
+  }, [intento, res, ctx, fuente, edadClave, registro, senal, picos, hashTramo, esDemo, senalPorLead]);
 
   /* libera la última URL del objeto al desmontar la vista */
   useEffect(

@@ -41,6 +41,8 @@ export interface DatosReportePdf {
   ctx: ContextoClasificacion;
   /** Origen del registro (caso demo o archivo del usuario). */
   fuente: string;
+  /** True si el registro proviene de un caso demo (sello en el PDF). */
+  esDemo?: boolean;
   edadClave: ClaveEdad;
   registro: MetadatosRegistro;
   /** Señal analizada: incluye el trazo en el PDF si se entrega. */
@@ -356,6 +358,18 @@ export function armarPdf(
   t("Origen del registro", MARGEN, y, 7.5, "normal", COLOR_GRIS);
   t(d.fuente, MARGEN, y + 4.4, 9.5, "bold", COLOR_TEXTO, ANCHO - 4);
   y += 10;
+  if (d.esDemo) {
+    t(
+      "CASO DE DEMOSTRACIÓN — datos sintéticos, no corresponden a un paciente real",
+      MARGEN,
+      y,
+      8,
+      "bold",
+      "#B45309", // ámbar 700
+      ANCHO - 4,
+    );
+    y += 6;
+  }
   kv(
     [
       ["FC media", `${fmt(d.ctx.fc, 0)} lpm`],
@@ -579,7 +593,7 @@ export function armarPdf(
   /* ===== 6 · metodología de la demo ===== */
   seccion("6. Metodología de la demo");
   const METODO = [
-    "1. Carga WFDB: el .hea define señales y frecuencia; el .dat se decodifica a mV (formatos 16, 24, 32, 80, 160 y 212) con semántica idéntica a wfdb-python. Se verifica que la frecuencia sea 500 Hz, la coherencia entre las muestras declaradas y disponibles, y el número de derivaciones del registro.",
+    "1. Carga WFDB: el .hea define señales y frecuencia; el .dat se decodifica a mV (formatos 16, 24, 32, 80, 160 y 212) con semántica idéntica a wfdb-python. Se verifica la coherencia entre las muestras declaradas y disponibles, y el número de derivaciones del registro. Si la frecuencia declarada difiere de 500 Hz (corpus ZZU pECG), la señal se remuestrea a 500 Hz (anti-alias + interpolación lineal) y luego se aplica la cadena DSP del proyecto (HP 0,5 Hz · notch 50 Hz · LP 40 Hz, fase cero), como antes del modelo DL.",
     "2. Selección de derivación: II si el registro la tiene; si no, la primera disponible.",
     "3. Detección de picos R: umbral adaptativo sobre la señal suavizada (aprox. 10 ms) con distancia mínima de 200 ms entre picos (máximo 300 lpm).",
     "4. Métricas: intervalos RR válidos entre 250 y 2500 ms; FC media, SDNN, RMSSD, pNN50 y CV de RR; ancho QRS medio; espículas de marcapasos; calidad de señal (SQI heurístico). La variabilidad con ventana de 10 s es indicativa, no HRV clínica válida.",

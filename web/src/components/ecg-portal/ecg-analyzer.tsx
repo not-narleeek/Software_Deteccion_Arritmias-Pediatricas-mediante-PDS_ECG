@@ -13,13 +13,13 @@ import {
   Check,
   ChevronDown,
   ChevronLeft,
-  ChevronRight,
   CircleAlert,
   ClipboardCopy,
   FileJson,
   FileText,
   History,
   House,
+  Info,
   Play,
   Search,
   Trash2,
@@ -27,7 +27,19 @@ import {
   Waves,
   X,
 } from "lucide-react";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import { leerRegistro, elegirLead, type RegistroWfdb } from "@/lib/ecg/wfdb";
+import { preprocesarParaModelo, FS_MODELO } from "@/lib/ecg/dsp";
 import {
   detectarPicos,
   rrDesdePicos,
@@ -74,9 +86,11 @@ import { TiraRitmo } from "./tira-demo";
    proyecto: barra superior (logo, búsqueda, ruta, formato
    WFDB), barra lateral «Estudio», lienzo de la señal con
    picos R marcados y tarjeta de clasificación con certeza.
-   Carga de registros WFDB (.hea + .dat) o casos demo,
-   detección de picos R, métricas RR y clasificador
-   heurístico. Todo en el navegador: ningún dato del
+   Carga de registros WFDB (.hea + .dat) o casos demo: cualquier
+   frecuencia de muestreo se remuestrea a 500 Hz y pasa por la cadena
+   DSP del proyecto (HP 0,5 Hz · notch 50 Hz · LP 40 Hz, fase cero)
+   antes de la detección de picos R, las métricas RR y la
+   clasificación heurística. Todo en el navegador: ningún dato del
    paciente sale del equipo.
    ============================================================ */
 
@@ -90,7 +104,10 @@ interface TiraLead {
 }
 
 interface EstadoSenal {
+  /** Señal preprocesada (remuestreada + cadena DSP) a 500 Hz. */
   senal: Float32Array;
+  /** Señal remuestreada pero sin filtrar: base para espículas de marcapasos. */
+  senalCruda: Float32Array;
   fs: number;
   picos: number[];
   rr: number[];
@@ -106,7 +123,7 @@ interface EstadoSenal {
 
 /** Estados de error dedicados, con causa explícita para el usuario. */
 interface ErrorCarga {
-  tipo: "formato" | "frecuencia" | "inconsistencia" | "sin-picos" | "aviso";
+  tipo: "formato" | "inconsistencia" | "sin-picos" | "aviso";
   titulo: string;
   detalle: string;
 }
@@ -199,6 +216,8 @@ export function EcgAnalyzer() {
   const [toast, setToast] = useState<string | null>(null);
   const [progreso, setProgreso] = useState<string | null>(null);
   const [demoCargado, setDemoCargado] = useState<TipoDemo | null>(null);
+  const [demosAbierto, setDemosAbierto] = useState(false);
+  const [acercaAbierto, setAcercaAbierto] = useState(false);
   const [idxLead, setIdxLead] = useState(0);
   const registroRef = useRef<{ registro: RegistroWfdb; fuente: string } | null>(null);
   const toastTimer = useRef<number | null>(null);
@@ -207,6 +226,37 @@ export function EcgAnalyzer() {
     setToast(texto);
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 4000);
+  };
+
+  /* exportación de los metadatos REALES parseados del .hea */
+  const descargarMetadatos = () => {
+    const r = registroRef.current;
+    if (!r || !estado) return;
+    const meta = {
+      nombre: r.registro.nombre,
+      frecuenciaHz: r.registro.fs,
+      duracionAnalizadaS: Math.round(duracion * 100) / 100,
+      nMuestrasDeclaradasEnHea: r.registro.nMuestras,
+      nDerivaciones: r.registro.leads.length,
+      derivacionAnalizada: estado.derivacion,
+      hashTramoSha256: hashEstado,
+      leads: r.registro.leads.map((l) => ({
+        nombre: l.nombre,
+        muestras: l.muestras,
+        gananciaAdc: l.ganancia,
+        unidadesOrigen: l.unidadesOrigen,
+        frecuenciaHz: l.fs,
+      })),
+    };
+    const blob = new Blob([JSON.stringify(meta, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${r.registro.nombre}-metadatos.json`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const inputArchivoRef = useRef<HTMLInputElement | null>(null);
@@ -231,16 +281,9 @@ export function EcgAnalyzer() {
     fuente: string,
     idxSolicitado?: number,
   ) => {
-    /* el corpus del proyecto (ZZU pECG) trabaja a 500 Hz: se rechaza
-       cualquier otra frecuencia con una causa explícita */
-    if (Math.abs(registro.fs - 500) > 0.5) {
-      setError({
-        tipo: "frecuencia",
-        titulo: "Frecuencia de muestreo no compatible",
-        detalle: `El registro declara ${fmt(registro.fs, 1)} Hz; el corpus ZZU pECG y el pipeline del proyecto trabajan a 500 Hz. Re-muestree el registro o elija otro.`,
-      });
-      return;
-    }
+    /* el corpus ZZU pECG y el modelo DL trabajan a 500 Hz: los registros
+       a otra frecuencia NO se rechazan — se remuestrean y se les aplica
+       la cadena DSP del proyecto antes de clasificar (preprocesarParaModelo) */
     /* derivación por defecto: II (o la primera disponible); el selector
        de la vista Señal permite cambiar entre las del registro */
     const idxDefecto = Math.max(
@@ -252,11 +295,15 @@ export function EcgAnalyzer() {
       registro.leads.length - 1,
     );
     const lead = registro.leads[idx];
-    const fs = lead.fs;
-    const maxN = Math.round(MAX_SEG * fs);
+    const fsOriginal = registro.fs;
+    const maxN = Math.round(MAX_SEG * fsOriginal);
     const recorte = (s: Float32Array) =>
       s.length > maxN ? s.subarray(0, maxN) : s;
-    const senal = recorte(lead.senal);
+    /* DSP del proyecto: remuestreo a 500 Hz (si hace falta) + cadena
+       F6 (HP 0,5 / notch 50 / LP 40, fase cero) antes de clasificar */
+    const pre = preprocesarParaModelo(recorte(lead.senal), fsOriginal);
+    const senal = pre.senal;
+    const fs = pre.fs;
     const validacion: string[] = [];
     let aviso = "";
     if (lead.senal.length > maxN) {
@@ -272,6 +319,12 @@ export function EcgAnalyzer() {
           : `El .dat tiene más muestras que las declaradas (${lead.muestras} de ${registro.nMuestras}): se analizó lo declarado.`,
       );
     }
+    if (Math.abs(fsOriginal - FS_MODELO) > 0.5) {
+      validacion.push(
+        `El registro declara ${fmt(fsOriginal, 1)} Hz; el corpus ZZU pECG y el modelo trabajan a 500 Hz: se remuestreó a 500 Hz antes de clasificar.`,
+      );
+    }
+    validacion.push(...pre.pasos);
     if (registro.leads.length === 9) {
       validacion.push(
         "Registro con 9 derivaciones: formato típico de menores de 7 años según RF-05.",
@@ -283,17 +336,19 @@ export function EcgAnalyzer() {
     }
     const picos = detectarPicos(senal, fs);
     const rr = rrDesdePicos(picos, fs);
-    /* tiras de todas las derivaciones para el anexo del PDF */
+    /* tiras de todas las derivaciones para el anexo del PDF: mismo
+       remuestreo + cadena DSP que la derivación analizada */
     const leads: TiraLead[] = registro.leads.map((l, i) => {
-      const s = recorte(l.senal);
+      const p = preprocesarParaModelo(recorte(l.senal), fsOriginal);
       return {
         nombre: l.nombre || `Canal ${i + 1}`,
-        senal: Float32Array.from(s),
-        picos: detectarPicos(s, fs),
+        senal: p.senal,
+        picos: detectarPicos(p.senal, fs),
       };
     });
     setEstado({
-      senal: Float32Array.from(senal),
+      senal,
+      senalCruda: pre.senalCruda,
       fs,
       picos,
       rr,
@@ -374,6 +429,16 @@ export function EcgAnalyzer() {
       });
       return;
     }
+    const dats = lista.filter((f) => /\.dat$/i.test(f.name));
+    if (!dats.length) {
+      setError({
+        tipo: "formato",
+        titulo: `Falta el archivo .dat de «${hea.name}»`,
+        detalle:
+          "El .hea describe la señal pero sin el .dat no hay muestras que analizar. Seleccione ambos archivos del registro juntos.",
+      });
+      return;
+    }
     try {
       const textoHeader = await hea.text();
       const buffers = new Map<string, ArrayBuffer>();
@@ -425,7 +490,8 @@ export function EcgAnalyzer() {
     const ctx: ContextoClasificacion = {
       ...met,
       anchoQRS: anchoQRSmedio(e.senal, e.fs, e.picos),
-      espiculas: hayEspiculas(e.senal, e.fs, e.picos),
+      /* espículas sobre la señal sin filtrar, como en preprocess.py */
+      espiculas: hayEspiculas(e.senalCruda ?? e.senal, e.fs, e.picos),
       edad: edadClave,
       sqi: calidadSenal(e.senal, e.fs, e.picos),
     };
@@ -524,6 +590,7 @@ export function EcgAnalyzer() {
     const rr = rrDesdePicos(a.picos, a.fs);
     const e: EstadoSenal = {
       senal: a.senal,
+      senalCruda: a.senal,
       fs: a.fs,
       picos: a.picos,
       rr,
@@ -575,6 +642,7 @@ export function EcgAnalyzer() {
         res: r.res,
         ctx: r.ctx,
         fuente: estado.fuente,
+        esDemo: demoCargado != null,
         edadClave: edad,
         registro: metadatosRegistro(estado),
         senal: estado.senal,
@@ -843,21 +911,208 @@ export function EcgAnalyzer() {
               );
             })}
           </nav>
+          {/* píldora de modo: continuidad del origen en señal y reporte */}
+          {estado ? (
+            demoCargado ? (
+              <span
+                className="hidden rounded-full border border-sem-atencion-borde bg-sem-atencion-suave px-2 py-0.5 text-[9.5px] font-bold tracking-[0.08em] text-sem-atencion sm:inline"
+                title="El registro cargado es un caso demo con datos sintéticos"
+              >
+                MODO DEMO
+              </span>
+            ) : (
+              <span
+                className="hidden rounded-full border border-neutral-200 bg-white px-2 py-0.5 text-[9.5px] font-bold tracking-[0.08em] text-neutral-600 sm:inline"
+              >
+                REGISTRO PROPIO
+              </span>
+            )
+          ) : null}
           <span className="ml-auto flex shrink-0 items-center gap-2">
-            <span className="hidden items-center gap-1.5 rounded-md border border-neutral-200 px-2 py-1 text-[10px] font-medium text-neutral-600 sm:flex">
-              <Waves className="h-3 w-3 text-neutral-500" aria-hidden="true" />
-              WFDB
-              {estado
-                ? ` · ${fmt(estado.fs, 0)} Hz · ${fmt(duracion, 1)} s`
-                : " · 500 Hz · 10 s"}
-            </span>
-            <span
-              className="flex h-7 w-7 items-center justify-center rounded-full bg-gradient-to-br from-teal-400 to-emerald-300 text-[10px] font-bold text-white"
-              aria-hidden="true"
-            >
-              P
-            </span>
-            <ChevronDown className="hidden h-3 w-3 text-neutral-400 sm:block" aria-hidden="true" />
+            {/* metadatos reales del registro: clickeable solo con registro cargado */}
+            {estado ? (
+              <Popover>
+                <PopoverTrigger asChild>
+                  <button
+                    type="button"
+                    className="hidden items-center gap-1.5 rounded-md border border-neutral-200 px-2 py-1 text-[10px] font-medium text-neutral-600 transition-colors hover:bg-neutral-50 focus-visible:outline-2 focus-visible:outline-sem-senal sm:flex"
+                    aria-label="Ver metadatos del registro WFDB cargado"
+                  >
+                    <Waves className="h-3 w-3 text-neutral-500" aria-hidden="true" />
+                    WFDB
+                    {` · ${fmt(estado.fs, 0)} Hz · ${fmt(duracion, 1)} s · ${estado.leads.length} der.`}
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent align="end" className="w-[300px] p-0">
+                  {(() => {
+                    const reg = registroRef.current?.registro;
+                    const noEstandar = estado.fs !== 500;
+                    const nueveDer = reg ? reg.leads.length === 9 : false;
+                    return (
+                      <div>
+                        <div className="border-b border-neutral-100 px-3 py-2">
+                          <p className="text-[11px] font-semibold text-neutral-800">
+                            Metadatos WFDB
+                          </p>
+                          <p className="font-mono text-[9.5px] text-neutral-400">
+                            {estado.registroNombre}.hea
+                          </p>
+                        </div>
+                        <div className="px-3 py-2">
+                          <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-[10.5px] leading-snug">
+                            <dt className="text-neutral-400">Derivación</dt>
+                            <dd className="font-medium text-neutral-700">{estado.derivacion}</dd>
+                            <dt className="text-neutral-400">Muestras</dt>
+                            <dd className="tabular-nums text-neutral-700">
+                              {reg
+                                ? `${reg.leads.find((l) => l.nombre === estado.derivacion)?.muestras ?? estado.senal.length}`
+                                : estado.senal.length}
+                            </dd>
+                            <dt className="text-neutral-400">Ganancia</dt>
+                            <dd className="tabular-nums text-neutral-700">
+                              {(() => {
+                                const l = reg?.leads.find((x) => x.nombre === estado.derivacion);
+                                return l ? `${fmt(l.ganancia, 0)} ADC/${l.unidadesOrigen}` : "—";
+                              })()}
+                            </dd>
+                            <dt className="text-neutral-400">Unidades</dt>
+                            <dd className="text-neutral-700">
+                              {(() => {
+                                const l = reg?.leads.find((x) => x.nombre === estado.derivacion);
+                                return l ? `${l.unidadesOrigen} → mV` : "mV";
+                              })()}
+                            </dd>
+                            <dt className="text-neutral-400">Frecuencia</dt>
+                            <dd className="tabular-nums text-neutral-700">{fmt(estado.fs, 0)} Hz</dd>
+                            <dt className="text-neutral-400">Duración</dt>
+                            <dd className="tabular-nums text-neutral-700">{fmt(duracion, 1)} s</dd>
+                            <dt className="text-neutral-400">Hash (SHA-256)</dt>
+                            <dd className="break-all font-mono text-[9.5px] text-neutral-500">
+                              {hashEstado ?? "calculando…"}
+                            </dd>
+                          </dl>
+                          {nueveDer || noEstandar ? (
+                            <div className="mt-2 flex flex-wrap gap-1">
+                              {nueveDer ? (
+                                <span className="rounded border-sem-atencion-borde bg-sem-atencion-suave px-1.5 py-0.5 text-[9.5px] font-semibold text-sem-atencion">
+                                  9 derivaciones — completadas con ceros (RF-05)
+                                </span>
+                              ) : null}
+                              {noEstandar ? (
+                                <span className="rounded border-sem-atencion-borde bg-sem-atencion-suave px-1.5 py-0.5 text-[9.5px] font-semibold text-sem-atencion">
+                                  Frecuencia no estándar (corpus ZZU: 500 Hz)
+                                </span>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
+                        <div className="border-t border-neutral-100 px-3 py-2">
+                          <button
+                            type="button"
+                            onClick={descargarMetadatos}
+                            className="flex h-7 w-full items-center justify-center gap-1.5 rounded-md border border-neutral-200 bg-white px-3 text-[11px] font-medium text-neutral-700 transition-colors hover:bg-neutral-50 focus-visible:outline-2 focus-visible:outline-sem-senal"
+                          >
+                            <FileJson className="h-3 w-3" aria-hidden="true" />
+                            Exportar metadatos (.json)
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </PopoverContent>
+              </Popover>
+            ) : null}
+
+            {/* «Acerca de»: reemplaza al avatar decorativo sin sistema de usuarios */}
+            <Dialog open={acercaAbierto} onOpenChange={setAcercaAbierto}>
+              <button
+                type="button"
+                aria-haspopup="dialog"
+                aria-expanded={acercaAbierto}
+                aria-label="Acerca de esta herramienta"
+                onClick={() => setAcercaAbierto(true)}
+                className="flex h-7 w-7 items-center justify-center rounded-full border border-neutral-200 text-neutral-500 transition-colors hover:bg-neutral-50 hover:text-neutral-800 focus-visible:outline-2 focus-visible:outline-sem-senal"
+              >
+                <Info className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <DialogContent className="max-w-[460px] gap-0 overflow-hidden p-0">
+                <div className="border-b border-neutral-100 px-5 pb-3 pt-4">
+                  <DialogTitle className="text-[15px] font-semibold tracking-tight text-neutral-900">
+                    Acerca de esta herramienta
+                  </DialogTitle>
+                  <DialogDescription className="mt-0.5 text-[11.5px] leading-snug text-neutral-500">
+                    Analizador de ECG pediátrico · Proyectos en TICS II (UDP,
+                    2S-2026)
+                  </DialogDescription>
+                </div>
+
+                <div className="flex flex-col gap-3 px-5 py-4 text-[12px] leading-snug">
+                  {/* qué hace, en una línea */}
+                  <div className="flex gap-2.5">
+                    <span
+                      className="mt-px flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-brand/10 text-brand"
+                      aria-hidden="true"
+                    >
+                      <Activity className="h-3.5 w-3.5" />
+                    </span>
+                    <p className="text-neutral-600">
+                      Analiza registros ECG en el navegador con procesamiento
+                      digital de señales: detección de picos R, métricas de
+                      intervalos RR y un clasificador heurístico de
+                      demostración.
+                    </p>
+                  </div>
+
+                  {/* aviso de uso: destacado, primer plano semántico */}
+                  <div className="flex gap-2.5 rounded-lg border border-sem-atencion-borde bg-sem-atencion-suave px-3 py-2.5">
+                    <CircleAlert
+                      className="mt-px h-4 w-4 shrink-0 text-sem-atencion"
+                      aria-hidden="true"
+                    />
+                    <p className="text-sem-atencion">
+                      <span className="font-semibold">
+                        No es un dispositivo médico.
+                      </span>{" "}
+                      No reemplaza la evaluación de un profesional de la salud.
+                      Uso exclusivamente académico.
+                    </p>
+                  </div>
+
+                  {/* qué es WFDB, en dos líneas */}
+                  <div className="flex gap-2.5">
+                    <span
+                      className="mt-px flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-neutral-100 text-neutral-500"
+                      aria-hidden="true"
+                    >
+                      <Waves className="h-3.5 w-3.5" />
+                    </span>
+                    <div className="min-w-0">
+                      <p className="font-semibold text-neutral-800">
+                        Formato WFDB (PhysioNet)
+                      </p>
+                      <p className="mt-0.5 text-neutral-500">
+                        Encabezado{" "}
+                        <code className="rounded bg-neutral-100 px-1 font-mono text-[10.5px]">
+                          .hea
+                        </code>{" "}
+                        con los metadatos +{" "}
+                        <code className="rounded bg-neutral-100 px-1 font-mono text-[10.5px]">
+                          .dat
+                        </code>{" "}
+                        con las muestras. Corpus del proyecto: ZZU pECG (12
+                        derivaciones, 500 Hz).
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="border-t border-neutral-100 bg-neutral-50 px-5 py-2.5 text-[10.5px] leading-snug text-neutral-400">
+                  Todo el análisis ocurre en su navegador: ningún dato sale de
+                  este equipo. Equipo Proyectos TICS II — demo académica sin
+                  certificación.
+                </div>
+              </DialogContent>
+            </Dialog>
           </span>
         </div>
 
@@ -899,10 +1154,10 @@ export function EcgAnalyzer() {
           </div>
 
           {/* área principal */}
-          <div className="relative min-w-0 flex-1 bg-[#F7F8FB] bg-dots-dark">
+          <div className="ecg-scroll relative h-full min-h-0 min-w-0 flex-1 overflow-y-auto bg-[#F7F8FB] bg-dots-dark">
             {error ? (
-              /* pantalla de error explícita: archivo corrupto/inválido,
-                 frecuencia incompatible o sin picos R detectables */
+              /* pantalla de error explícita: archivo corrupto/inválido
+                 o sin picos R detectables */
               <div
                 className="flex min-h-full flex-1 items-center justify-center p-6"
                 role="alert"
@@ -946,39 +1201,121 @@ export function EcgAnalyzer() {
             {!error && vistaEfectiva === "registros" ? (
               <div className="flex flex-col px-3 pt-4 pb-8 sm:px-6 sm:pt-6 lg:px-10">
                 <div className="mx-auto w-full max-w-[1180px]">
-                  {/* encabezado de la vista */}
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <h3 className="text-[17px] font-semibold tracking-tight text-neutral-900">
-                      Cargar registro
-                    </h3>
-                    <span className="rounded border border-pink-300 bg-pink-50 px-1.5 py-px text-[9px] font-bold tracking-[0.08em] text-pink-600">
-                      WFDB
+                  {/* ===== zona de carga real: héroe de ancho completo ===== */}
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    aria-label="Zona de carga: arrastre o seleccione los archivos del registro WFDB"
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        inputArchivoRef.current?.click();
+                      }
+                    }}
+                    className={`tarjeta-ecg flex min-h-[38vh] flex-col items-center justify-center px-4 py-8 text-center transition-colors focus-visible:outline-2 focus-visible:outline-sem-senal ${
+                      arrastrando
+                        ? "border-sem-senal bg-sem-senal/5 ring-2 ring-sem-senal"
+                        : "hover:border-brand/40"
+                    }`}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setArrastrando(true);
+                    }}
+                    onDragLeave={() => setArrastrando(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setArrastrando(false);
+                      if (e.dataTransfer.files && e.dataTransfer.files.length) {
+                        void leerArchivos(e.dataTransfer.files);
+                      }
+                    }}
+                  >
+                    <span
+                      className={`mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-brand/10 text-brand transition-transform ${
+                        arrastrando ? "scale-110 bg-brand/15" : ""
+                      }`}
+                      aria-hidden="true"
+                    >
+                      <UploadCloud className="h-6 w-6" />
                     </span>
+                    <h3 className="text-[19px] font-semibold tracking-tight text-neutral-900">
+                      Analiza tu registro ECG
+                    </h3>
+                    <p className="mt-1 max-w-[56ch] text-[12px] leading-snug text-neutral-500">
+                      Arrastre los archivos WFDB aquí o selecciónelos desde su
+                      equipo. El análisis ocurre íntegramente en este navegador.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => inputArchivoRef.current?.click()}
+                      className="mt-4 flex h-9 items-center gap-1.5 rounded-md bg-neutral-900 px-4 text-[12.5px] font-semibold text-white transition-colors hover:bg-neutral-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sem-senal"
+                    >
+                      <UploadCloud className="h-4 w-4" aria-hidden="true" />
+                      Seleccionar archivos
+                    </button>
+                    <p className="mt-4 flex flex-wrap items-center justify-center gap-1.5 text-[10.5px] text-neutral-400">
+                      <code className="rounded bg-neutral-100 px-1.5 py-0.5 font-mono text-neutral-600">
+                        .hea
+                      </code>
+                      <span aria-hidden="true">+</span>
+                      <code className="rounded bg-neutral-100 px-1.5 py-0.5 font-mono text-neutral-600">
+                        .dat
+                      </code>
+                      <span aria-hidden="true">·</span>
+                      <span>cualquier Hz → remuestreo a 500 Hz</span>
+                      <span aria-hidden="true">·</span>
+                      <span>derivación II</span>
+                    </p>
+                    <input
+                      ref={inputArchivoRef}
+                      type="file"
+                      accept=".hea,.dat"
+                      multiple
+                      hidden
+                      aria-label="Seleccionar archivos WFDB"
+                      onChange={(e) => {
+                        if (e.target.files?.length) void leerArchivos(e.target.files);
+                      }}
+                    />
                   </div>
-                  <p className="mt-1.5 max-w-[62ch] text-[12px] leading-snug text-neutral-500">
-                    Un caso de demostración o su propio registro{" "}
-                    <code className="rounded bg-white px-1 text-neutral-600 ring-1 ring-neutral-200">
-                      .hea + .dat
-                    </code>{" "}
-                    del corpus ZZU pECG. El análisis ocurre íntegramente en este navegador.
-                  </p>
 
-                  <div className="mt-5 grid items-stretch gap-4 lg:grid-cols-[1.35fr_1fr]">
-                    {/* casos de demostración: tira de ritmo real por caso */}
-                    <section className="flex flex-col overflow-hidden rounded-xl border border-neutral-200/80 bg-white shadow-sm">
-                      <header className="flex items-baseline justify-between border-b border-neutral-100 px-4 py-2.5">
-                        <p className="text-[9.5px] font-semibold uppercase tracking-[0.14em] text-neutral-400">
-                          Casos de demostración
-                        </p>
-                        <p className="font-mono text-[9px] text-neutral-400">10 s @ 500 Hz</p>
-                      </header>
+                  {/* ===== casos demo: acordeón colapsado bajo la carga ===== */}
+                  <section
+                    className="mt-4 tarjeta-ecg overflow-hidden"
+                    aria-label="Casos de ejemplo"
+                  >
+                    <button
+                      type="button"
+                      aria-expanded={demosAbierto}
+                      onClick={() => setDemosAbierto((v) => !v)}
+                      className="flex w-full items-center gap-2 px-4 py-2.5 transition-colors hover:bg-neutral-50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-sem-senal"
+                    >
+                      <span className="rounded bg-sem-atencion-suave px-1.5 py-px text-[9px] font-bold tracking-[0.08em] text-sem-atencion">
+                        DEMO
+                      </span>
+                      <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-neutral-500">
+                        Casos de ejemplo ({DEMOS.length})
+                      </p>
+                      <span className="ml-auto flex items-center gap-2">
+                        <span className="font-mono text-[9px] text-neutral-400">
+                          datos sintéticos · 10 s @ 500 Hz
+                        </span>
+                        <ChevronDown
+                          className={`h-3.5 w-3.5 text-neutral-400 transition-transform ${
+                            demosAbierto ? "rotate-180" : ""
+                          }`}
+                          aria-hidden="true"
+                        />
+                      </span>
+                    </button>
+                    {demosAbierto ? (
                       <div
-                        className="flex flex-1 flex-col justify-center p-1.5"
+                        className="border-t border-neutral-100 p-2"
                         role="group"
                         aria-label="Casos de demostración"
                       >
                         {demosFiltradas.length ? (
-                          <div className="grid gap-2 p-2 sm:grid-cols-2">
+                          <div className="flex flex-col gap-1">
                             {demosFiltradas.map((d) => {
                               const cargado = demoCargado === d.id;
                               return (
@@ -987,45 +1324,40 @@ export function EcgAnalyzer() {
                                   type="button"
                                   onClick={() => cargarDemo(d.id)}
                                   aria-pressed={cargado}
-                                  className={`tarjeta-ecg group flex flex-col gap-2 p-2 text-left transition-all focus-visible:outline-2 focus-visible:outline-sem-senal hover:-translate-y-0.5 hover:border-sem-senal hover:shadow-md ${
-                                    cargado
-                                      ? "border-sem-normal ring-1 ring-sem-normal"
-                                      : ""
+                                  className={`group flex w-full items-center gap-3 rounded-lg px-2 py-1.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-sem-senal hover:bg-neutral-50 ${
+                                    cargado ? "bg-sem-normal-suave" : ""
                                   }`}
                                 >
                                   <TiraRitmo
                                     tipo={d.id}
-                                    className={`h-14 w-full rounded-md border border-neutral-100 bg-neutral-50/70 p-1 ${d.tinta}`}
+                                    className={`h-8 w-[110px] shrink-0 rounded border border-neutral-100 bg-neutral-50/70 p-0.5 grayscale transition-all group-hover:grayscale-0 ${d.tinta}`}
                                   />
-                                  <span className="flex min-w-0 items-center gap-1.5">
-                                    <span className="min-w-0 flex-1">
-                                      <span className="block truncate text-[13px] font-semibold text-neutral-800">
-                                        {d.nombre}
-                                      </span>
-                                      <span className="block truncate text-[11px] text-neutral-400">
-                                        {d.descripcion}
-                                      </span>
+                                  <span className="min-w-0 flex-1">
+                                    <span className="block truncate text-[12.5px] font-semibold text-neutral-800">
+                                      {d.nombre}
                                     </span>
-                                    <span className="flex shrink-0 items-center gap-1">
-                                      <span className="rounded bg-neutral-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-neutral-500">
-                                        {d.lpm} lpm
-                                      </span>
-                                      {cargado ? (
-                                        <span className="flex items-center gap-0.5 rounded bg-sem-normal-suave px-1.5 py-0.5 text-[10px] font-semibold text-sem-normal">
-                                          <Check
-                                            className="h-3 w-3"
-                                            strokeWidth={3}
-                                            aria-hidden="true"
-                                          />
-                                          Cargado
-                                        </span>
-                                      ) : (
-                                        <ChevronRight
-                                          className="h-3.5 w-3.5 shrink-0 text-neutral-300 transition-colors group-hover:text-sem-senal"
+                                    <span className="block truncate text-[10.5px] text-neutral-400">
+                                      {d.descripcion}
+                                    </span>
+                                  </span>
+                                  <span className="flex shrink-0 items-center gap-2">
+                                    <span className="rounded bg-neutral-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-neutral-500">
+                                      {d.lpm} lpm
+                                    </span>
+                                    {cargado ? (
+                                      <span className="flex items-center gap-0.5 rounded bg-sem-normal-suave px-1.5 py-0.5 text-[10px] font-semibold text-sem-normal">
+                                        <Check
+                                          className="h-3 w-3"
+                                          strokeWidth={3}
                                           aria-hidden="true"
                                         />
-                                      )}
-                                    </span>
+                                        Cargado
+                                      </span>
+                                    ) : (
+                                      <span className="rounded-md border border-neutral-200 px-2 py-0.5 text-[10.5px] font-medium text-neutral-500 transition-colors group-hover:border-neutral-300 group-hover:text-neutral-700">
+                                        Explorar caso
+                                      </span>
+                                    )}
                                   </span>
                                 </button>
                               );
@@ -1036,102 +1368,18 @@ export function EcgAnalyzer() {
                             Sin resultados para «{consulta}».
                           </p>
                         )}
+                        <p className="px-2 pb-1 pt-1.5 text-[9.5px] leading-snug text-neutral-400">
+                          Datos sintéticos — no corresponden a pacientes reales.
+                        </p>
                       </div>
-                    </section>
+                    ) : null}
+                  </section>
 
-                    {/* carga de archivos propios */}
-                    <section className="flex flex-col gap-3">
-                      <div
-                        className={`flex flex-1 flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-8 text-center transition-colors ${
-                          arrastrando
-                            ? "border-brand bg-brand/5"
-                            : "border-neutral-200 bg-white shadow-sm"
-                        }`}
-                        onDragOver={(e) => {
-                          e.preventDefault();
-                          setArrastrando(true);
-                        }}
-                        onDragLeave={() => setArrastrando(false)}
-                        onDrop={(e) => {
-                          e.preventDefault();
-                          setArrastrando(false);
-                          if (e.dataTransfer.files && e.dataTransfer.files.length) {
-                            void leerArchivos(e.dataTransfer.files);
-                          }
-                        }}
-                      >
-                        <span
-                          className={`mb-2.5 flex h-10 w-10 items-center justify-center rounded-full bg-brand/10 text-brand transition-transform ${
-                            arrastrando ? "scale-110 bg-brand/15" : ""
-                          }`}
-                          aria-hidden="true"
-                        >
-                          <UploadCloud className="h-5 w-5" />
-                        </span>
-                        <p className="text-[13px] font-medium text-neutral-700">
-                          Arrastre el registro aquí
-                        </p>
-                        <p className="mt-1 text-[11.5px] text-neutral-500">
-                          o{" "}
-                          <button
-                            type="button"
-                            className="font-semibold text-brand underline underline-offset-2 hover:text-brand-deep"
-                            onClick={() => inputArchivoRef.current?.click()}
-                          >
-                            seleccione los archivos
-                          </button>{" "}
-                          desde su equipo
-                        </p>
-                        <p className="mt-3 flex items-center gap-1.5 text-[10.5px] text-neutral-400">
-                          <code className="rounded bg-neutral-100 px-1.5 py-0.5 font-mono text-neutral-600">
-                            .hea
-                          </code>
-                          <span aria-hidden="true">+</span>
-                          <code className="rounded bg-neutral-100 px-1.5 py-0.5 font-mono text-neutral-600">
-                            .dat
-                          </code>
-                        </p>
-                        <input
-                          ref={inputArchivoRef}
-                          type="file"
-                          accept=".hea,.dat"
-                          multiple
-                          hidden
-                          aria-label="Seleccionar archivos WFDB"
-                          onChange={(e) => {
-                            if (e.target.files?.length) void leerArchivos(e.target.files);
-                          }}
-                        />
-                      </div>
-
-                      {/* resumen del formato esperado */}
-                      <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1.5 rounded-lg border border-neutral-200/60 bg-white/60 px-4 py-3 text-[10.5px] leading-snug">
-                        <dt className="font-medium text-neutral-500">Encabezado</dt>
-                        <dd className="text-neutral-400">
-                          <code className="rounded bg-neutral-100 px-1 text-neutral-600">.hea</code>{" "}
-                          define las señales y la frecuencia de muestreo
-                        </dd>
-                        <dt className="font-medium text-neutral-500">Muestras</dt>
-                        <dd className="text-neutral-400">
-                          <code className="rounded bg-neutral-100 px-1 text-neutral-600">.dat</code>{" "}
-                          con los valores digitalizados
-                        </dd>
-                        <dt className="font-medium text-neutral-500">Derivación</dt>
-                        <dd className="text-neutral-400">
-                          II del registro, o la primera disponible
-                        </dd>
-                      </dl>
-                      <p className="px-1 text-[9.5px] leading-snug text-neutral-400">
-                        WFDB es el estándar de registros de PhysioNet que usa el corpus ZZU pECG.
-                      </p>
-
-                      <div className="md:hidden">
-                        <p className="mb-1 px-1 text-[9.5px] font-semibold uppercase tracking-[0.14em] text-neutral-400">
-                          Paciente · edad
-                        </p>
-                        {selectorEdad("edad-movil")}
-                      </div>
-                    </section>
+                  <div className="mt-3 md:hidden">
+                    <p className="mb-1 px-1 text-[9.5px] font-semibold uppercase tracking-[0.14em] text-neutral-400">
+                      Paciente · edad
+                    </p>
+                    {selectorEdad("edad-movil")}
                   </div>
 
                   {/* análisis guardados en este navegador (IndexedDB) */}
@@ -1530,7 +1778,7 @@ export function EcgAnalyzer() {
 
             {/* ======== vista Reporte ======== */}
             {!error && vistaEfectiva === "reporte" && resultado ? (
-              <div className="h-full overflow-y-auto px-3 py-4 pb-10 sm:px-4 sm:py-5">
+              <div className="px-3 py-4 pb-10 sm:px-4 sm:py-5">
                 <div className="mx-auto w-full max-w-[1120px]">
                   <div className="flex flex-wrap items-center gap-2">
                     <button
@@ -1577,6 +1825,7 @@ export function EcgAnalyzer() {
                         senal={estado?.senal}
                         picos={estado?.picos}
                         hashTramo={hashEstado ?? undefined}
+                        esDemo={demoCargado != null}
                         senalPorLead={estado?.leads}
                       />
                       {/* descarga dual (PDF + JSON) y resumen para telemedicina */}
@@ -1630,14 +1879,14 @@ export function EcgAnalyzer() {
             Demo académica — no es un dispositivo médico ni reemplaza la
             evaluación de un profesional de la salud.
           </span>
-          <span className="ml-auto hidden items-center gap-1 sm:flex">
-            <Check className="h-2.5 w-2.5" strokeWidth={3} aria-hidden="true" />
-            {resultado
-              ? "Analizado en el navegador"
-              : estado
-                ? "Señal procesada en el navegador"
-                : "WFDB · 500 Hz · 10 s"}
-          </span>
+          {estado ? (
+            <span className="ml-auto hidden items-center gap-1 sm:flex">
+              <Check className="h-2.5 w-2.5" strokeWidth={3} aria-hidden="true" />
+              {resultado
+                ? "Analizado en el navegador"
+                : "Señal procesada en el navegador"}
+            </span>
+          ) : null}
         </footer>
       </div>
 
