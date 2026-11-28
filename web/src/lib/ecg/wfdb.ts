@@ -244,10 +244,18 @@ function bytesPorCuadro(fmt: string, nSenales: number, mpp: number): number {
 
 /* ---------- API principal ----------
    textoHeader: contenido del .hea
-   obtenerDatos(nombreArchivo) → ArrayBuffer | null                       */
+   obtenerDatos(nombreArchivo) → ArrayBuffer | null
+   opciones.maxSegundos: decodifica solo el prefijo necesario (margen de
+   skew incluido); acelera registros largos, pues el análisis usa una
+   ventana de 10 s. «muestras» sigue informando el total disponible.  */
+export interface OpcionesLectura {
+  maxSegundos?: number;
+}
+
 export function leerRegistro(
   textoHeader: string,
   obtenerDatos: (nombreArchivo: string) => ArrayBuffer | null | undefined,
+  opciones: OpcionesLectura = {},
 ): RegistroWfdb {
   const lineas = textoHeader
     .split(/\r?\n/)
@@ -306,8 +314,16 @@ export function leerRegistro(
     const vista = new DataView(buffer);
     const bytesCuadro = bytesPorCuadro(s0.fmt, g.senales.length, s0.mpp);
     const disponibles = Math.max(0, Math.floor((buffer.byteLength - s0.byteOffset) / bytesCuadro));
-    const nCuadros =
+    const disponiblesDeclaradas =
       rec.nMuestras !== null ? Math.min(rec.nMuestras, disponibles) : disponibles;
+    let nCuadros = disponiblesDeclaradas;
+    if (opciones.maxSegundos !== undefined) {
+      /* prefijo suficiente para la ventana de análisis, más los cuadros
+         que el skew recorta del inicio */
+      const necesarios =
+        Math.ceil(opciones.maxSegundos * rec.fs) + s0.skew * s0.mpp;
+      nCuadros = Math.min(disponiblesDeclaradas, necesarios);
+    }
     if (nCuadros < 2) error(`El archivo ${s0.archivo} parece vacío o truncado.`);
     const stream = decodificar(s0.fmt, vista, s0.byteOffset, nCuadros, g.senales.length);
 
@@ -338,7 +354,9 @@ export function leerRegistro(
         nombre: s.nombre,
         unidades: "mV",
         fs: rec.fs * mpp,
-        muestras: fisica.length,
+        /* total de cuadros disponibles en el .dat (aunque el decode sea
+           un prefijo): los avisos de truncado siguen siendo correctos */
+        muestras: disponiblesDeclaradas,
         senal: fisica,
         ganancia: s.ganancia,
         unidadesOrigen: s.unidades,

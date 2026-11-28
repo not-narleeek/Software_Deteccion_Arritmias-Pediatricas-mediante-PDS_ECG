@@ -219,7 +219,13 @@ export function EcgAnalyzer() {
   const [demosAbierto, setDemosAbierto] = useState(false);
   const [acercaAbierto, setAcercaAbierto] = useState(false);
   const [idxLead, setIdxLead] = useState(0);
-  const registroRef = useRef<{ registro: RegistroWfdb; fuente: string } | null>(null);
+  /* registro cargado + caché de tiras DSP por derivación: cada lead se
+     preprocesa una sola vez (recarga o cambio de derivación = instantáneo) */
+  const registroRef = useRef<{
+    registro: RegistroWfdb;
+    fuente: string;
+    tiras: Map<number, TiraLead>;
+  } | null>(null);
   const toastTimer = useRef<number | null>(null);
 
   const mostrarToast = (texto: string) => {
@@ -337,14 +343,22 @@ export function EcgAnalyzer() {
     const picos = detectarPicos(senal, fs);
     const rr = rrDesdePicos(picos, fs);
     /* tiras de todas las derivaciones para el anexo del PDF: mismo
-       remuestreo + cadena DSP que la derivación analizada */
+       remuestreo + cadena DSP que la derivación analizada; caché por
+       derivación para no repetir el DSP en cambios de lead */
+    const cache = registroRef.current?.registro === registro
+      ? registroRef.current.tiras
+      : new Map<number, TiraLead>();
     const leads: TiraLead[] = registro.leads.map((l, i) => {
-      const p = preprocesarParaModelo(recorte(l.senal), fsOriginal);
-      return {
+      const enCache = cache.get(i);
+      if (enCache) return enCache;
+      const p = i === idx ? pre : preprocesarParaModelo(recorte(l.senal), fsOriginal);
+      const tira: TiraLead = {
         nombre: l.nombre || `Canal ${i + 1}`,
         senal: p.senal,
         picos: detectarPicos(p.senal, fs),
       };
+      cache.set(i, tira);
+      return tira;
     });
     setEstado({
       senal,
@@ -405,7 +419,7 @@ export function EcgAnalyzer() {
       const registro = leerRegistro(hea, () => dat);
       const info = DEMOS.find((d) => d.id === nombre);
       const fuente = `Caso de demostración — ${info ? info.nombre : nombre}`;
-      registroRef.current = { registro, fuente };
+      registroRef.current = { registro, fuente, tiras: new Map() };
       setDemoCargado(nombre);
       mostrarRegistro(registro, fuente);
     } catch (e) {
@@ -441,15 +455,22 @@ export function EcgAnalyzer() {
     }
     try {
       const textoHeader = await hea.text();
-      const buffers = new Map<string, ArrayBuffer>();
-      for (const f of lista.filter((f) => /\.dat$/i.test(f.name))) {
-        buffers.set(f.name.toLowerCase(), await f.arrayBuffer());
-      }
-      const registro = leerRegistro(textoHeader, (nombre) =>
-        buffers.get(nombre.toLowerCase()),
+      /* lectura paralela de todos los .dat del registro */
+      const entradas = await Promise.all(
+        lista
+          .filter((f) => /\.dat$/i.test(f.name))
+          .map(async (f) => [f.name.toLowerCase(), await f.arrayBuffer()] as const),
+      );
+      const buffers = new Map(entradas);
+      /* solo se decodifica la ventana de análisis (10 s + margen): el
+         tiempo de carga no crece con la duración del registro */
+      const registro = leerRegistro(
+        textoHeader,
+        (nombre) => buffers.get(nombre.toLowerCase()),
+        { maxSegundos: MAX_SEG + 2 },
       );
       const fuente = `Registro WFDB: ${hea.name.replace(/\.hea$/i, "")}`;
-      registroRef.current = { registro, fuente };
+      registroRef.current = { registro, fuente, tiras: new Map() };
       setDemoCargado(null);
       mostrarRegistro(registro, fuente);
     } catch (e) {
