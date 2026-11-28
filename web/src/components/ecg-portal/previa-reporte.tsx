@@ -36,6 +36,11 @@ interface Props {
   hashTramo?: string;
   /** True si el registro es un caso demo (sello en el PDF). */
   esDemo?: boolean;
+  /** Fila «Cadena DSP aplicada» del PDF (etapas con efectos medidos). */
+  cadenaDsp?: {
+    etapa: string;
+    parametros: string;
+    efecto: string;
   }[];
 }
 
@@ -49,6 +54,7 @@ export function PreviaReportePdf({
   picos,
   hashTramo,
   esDemo,
+  cadenaDsp,
 }: Props) {
   const [previa, setPrevia] = useState<ReportePreviaPdf | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -68,6 +74,7 @@ export function PreviaReportePdf({
       picos,
       hashTramo,
       esDemo,
+      cadenaDsp,
       fechaStr: new Date().toLocaleString("es-CL"),
     })
       .then((r) => {
@@ -86,7 +93,7 @@ export function PreviaReportePdf({
     return () => {
       vigente = false;
     };
-  }, [intento, res, ctx, fuente, edadClave, registro, senal, picos, hashTramo, esDemo, senalPorLead]);
+  }, [intento, res, ctx, fuente, edadClave, registro, senal, picos, hashTramo, esDemo, cadenaDsp]);
 
   /* libera la última URL del objeto al desmontar la vista */
   useEffect(
@@ -151,11 +158,6 @@ export function PreviaReportePdf({
         <Download className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
         {previa ? "Descargar PDF" : "Generando PDF…"}
       </Button>
-      <p className="px-1 text-[9.5px] leading-snug text-neutral-400">
-        Es el mismo documento que se descarga, generado en el navegador: la señal nunca
-        sale del equipo. Si el visor no está disponible en su navegador (p. ej. en
-        móviles), use «Descargar PDF».
-      </p>
     </section>
   );
 }

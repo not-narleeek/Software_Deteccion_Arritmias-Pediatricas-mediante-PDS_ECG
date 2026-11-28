@@ -50,6 +50,11 @@ export interface DatosReportePdf {
   picos?: number[];
   /** Hash SHA-256 (prefijo 64 bits) del tramo analizado, para trazabilidad. */
   hashTramo?: string;
+  /** Fila «Cadena DSP aplicada»: etapa, parámetros y efecto medido. */
+  cadenaDsp?: {
+    etapa: string;
+    parametros: string;
+    efecto: string;
   }[];
   fechaStr: string;
 }
@@ -407,6 +412,59 @@ export function armarPdf(
       COLOR_GRIS_CLARO,
     );
     y += 5;
+  }
+
+  /* ===== 2-bis · cadena DSP aplicada ===== */
+  if (d.cadenaDsp?.length) {
+    nuevoRenglon(10);
+    t(
+      "Cadena DSP aplicada (remuestreo, filtros en fase cero y normalización, con su efecto medido)",
+      MARGEN,
+      y,
+      8.5,
+      "bold",
+      COLOR_TEXTO,
+    );
+    y += 5.5;
+    const COLS_DSP = [
+      { titulo: "Etapa", ancho: 36 },
+      { titulo: "Parámetros", ancho: 62 },
+      { titulo: "Efecto medido", ancho: 82 },
+    ];
+    /* cabecera de la tabla */
+    nuevoRenglon(7);
+    doc.setFillColor("#f3f4f6");
+    doc.rect(MARGEN, y - 4.2, ANCHO, 6, "F");
+    let cxDsp = MARGEN;
+    for (const col of COLS_DSP) {
+      t(col.titulo, cxDsp + 1.6, y, 7.5, "bold", "#374151", col.ancho - 3);
+      cxDsp += col.ancho;
+    }
+    y += 4.4;
+    d.cadenaDsp.forEach((f, i) => {
+      doc.setFontSize(7.6);
+      const lineas = [f.etapa, f.parametros, f.efecto].map((c, j) =>
+        doc.splitTextToSize(limpiar(c), COLS_DSP[j].ancho - 3),
+      );
+      const alto = Math.max(...lineas.map((l) => l.length)) * 3.4 + 2.2;
+      nuevoRenglon(alto + 1);
+      if (i % 2 === 1) {
+        doc.setFillColor("#fafafa");
+        doc.rect(MARGEN, y - 3.2, ANCHO, alto, "F");
+      }
+      let cxDsp = MARGEN;
+      lineas.forEach((l, j) => {
+        doc.setFont("helvetica", j === 0 ? "bold" : "normal");
+        doc.setTextColor(j === 0 ? COLOR_TEXTO : "#374151");
+        doc.text(l, cxDsp + 1.6, y);
+        cxDsp += COLS_DSP[j].ancho;
+      });
+      doc.setDrawColor(COLOR_LINEA);
+      doc.setLineWidth(0.2);
+      doc.line(MARGEN, y + alto - 3, MARGEN + ANCHO, y + alto - 3);
+      y += alto;
+    });
+    y += 2;
   }
 
   /* ===== 3 · desglose auditable ===== */

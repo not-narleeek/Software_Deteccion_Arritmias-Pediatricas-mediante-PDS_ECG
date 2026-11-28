@@ -395,12 +395,6 @@ export function ResultadoPanel({ res, ctx, onOtro }: Props) {
           )}
         </div>
 
-        <p className="text-xs leading-relaxed text-neutral-400">
-          Las probabilidades provienen del clasificador heurístico de
-          demostración del portal; no corresponden al modelo F22 del proyecto.
-          Confirme siempre con la evaluación clínica.
-        </p>
-
         <div className="flex flex-wrap gap-2.5">
           <Button
             variant="secondary"

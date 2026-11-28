@@ -11,6 +11,12 @@
 import { leerRegistro, type RegistroWfdb } from "./wfdb";
 import { preprocesarParaModelo } from "./dsp";
 import { detectarPicos } from "./signal";
+import {
+  analizarEtapas,
+  type MetricasPorEtapa,
+  type EspectrosPorEtapa,
+} from "./inspector-core";
+import type { EtapaSenal } from "./dsp";
 
 /** Petición del hilo principal (los File se clonan, no se copian bytes). */
 export interface PeticionLectura {
@@ -22,11 +28,16 @@ export interface PeticionLectura {
   margenSegundos: number;
 }
 
-/** Tira de una derivación ya preprocesada (misma forma que TiraLead). */
+/** Tira de una derivación ya preprocesada (misma forma que TiraLead),
+    con la cadena DSP conservada: señales intermedias por etapa,
+    métricas cuantificadas y espectros (FFT corrida aquí, en el worker). */
 export interface TiraProcesada {
   nombre: string;
   senal: Float32Array;
   picos: number[];
+  etapas: EtapaSenal[];
+  metricas: MetricasPorEtapa;
+  espectros: EspectrosPorEtapa;
 }
 
 export interface ResultadoLectura {
@@ -74,10 +85,15 @@ self.onmessage = async (evento: MessageEvent<PeticionLectura>) => {
     registro.leads.forEach((l, i) => {
       const pre = preprocesarParaModelo(recorte(l.senal), registro.fs);
       if (!pasos.length) pasos = pre.pasos;
+      /* métricas + espectros por etapa: el FFT corre aquí, en el worker */
+      const { metricas, espectros } = analizarEtapas(pre.etapas, pre.fs);
       tiras.push({
         nombre: l.nombre || `Canal ${i + 1}`,
         senal: pre.senal,
         picos: detectarPicos(pre.senal, pre.fs),
+        etapas: pre.etapas,
+        metricas,
+        espectros,
       });
       crudas.push(pre.senalCruda);
     });
