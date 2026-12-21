@@ -695,7 +695,7 @@ export function FooterEcg() {
             <span className="flex items-center gap-2">
               <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-white p-1">
                 <img
-                  src="/images/logo-proyecto.svg"
+                  src={`${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/images/logo-proyecto.svg`}
                   alt=""
                   className="h-full w-full"
                   aria-hidden="true"

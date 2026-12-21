@@ -790,3 +790,13 @@ de estabilidad y test pendiente se mantuvo como cierre secundario.
 
 Se generó `output/presentations/Presentacion-Final-Resultados-Claros-v3.pptx`.
 Las ocho láminas finales se renderizaron e inspeccionaron individualmente.
+
+
+## Publicación del portal en GitHub Pages
+
+- Objetivo: publicar `web/` como sitio estático.
+- Alcance: configuración Next.js, rutas, estadísticas y workflow de Pages.
+- Supuestos: el propietario habilita Pages con GitHub Actions; los ONNX no están en Git.
+- Pasos: exportar, validar rutas y desplegar `web/out`.
+- Validación: build estático y comprobación de archivos exportados.
+- Riesgos: el motor heurístico explícito será el disponible hasta publicar los ONNX verificados.

@@ -8,7 +8,7 @@ const REPO_URL =
 
 const NAV_ITEMS = [
   { href: "#pipeline", label: "Pipeline" },
-  { href: "/analizador", label: "Analizar ECG" },
+  { href: `${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/analizador/`, label: "Analizar ECG" },
   { href: "#guia", label: "Guía" },
   { href: "#modelo", label: "Modelo F22" },
   { href: "#limitaciones", label: "Limitaciones" },
@@ -25,7 +25,7 @@ export function SiteHeaderEcg() {
         >
           <span className="flex h-12 w-12 items-center justify-center">
             <img
-              src="/images/logo-proyecto-blanco.svg"
+              src={`${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/images/logo-proyecto-blanco.svg`}
               alt=""
               className="h-full w-full"
               aria-hidden="true"
@@ -77,7 +77,7 @@ export function HeroEcg() {
       {/* foto de cielo continua como fondo del hero, fundida al azul de marca */}
       <div className="absolute inset-0 -z-10" aria-hidden="true">
         <img
-          src="/images/sky-hero.jpg"
+          src={`${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/images/sky-hero.jpg`}
           alt=""
           className="h-full w-full object-cover"
           style={{ objectPosition: "center bottom" }}
@@ -105,7 +105,7 @@ export function HeroEcg() {
         </p>
         <div className="mt-9 flex flex-wrap items-center justify-center gap-3.5">
           <a
-            href="/analizador"
+            href={`${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/analizador/`}
             className="flex h-12 items-center whitespace-nowrap rounded-lg bg-neutral-950 px-6 text-[14px] font-semibold text-white transition-colors hover:bg-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
           >
             Analizar un ECG

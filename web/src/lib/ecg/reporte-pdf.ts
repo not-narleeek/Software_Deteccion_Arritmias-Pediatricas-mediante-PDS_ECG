@@ -103,7 +103,7 @@ async function logoDataUrl(): Promise<string | null> {
   const img = new Image();
   img.onload = () => resolve();
   img.onerror = () => reject(new Error("No se pudo cargar el logo"));
-  img.src = "/images/logo-proyecto.svg";
+  img.src = `${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/images/logo-proyecto.svg`;
   try {
     await promise;
   } catch {

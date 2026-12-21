@@ -277,16 +277,16 @@ export async function cargarF22(): Promise<
   }
   cargaSesiones = (async () => {
     const ortLib = await ort();
-    ortLib.env.wasm.wasmPaths = "/modelos/ort/";
+    ortLib.env.wasm.wasmPaths = `${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/modelos/ort/`;
     ortLib.env.wasm.numThreads = 1; // sin SharedArrayBuffer (sin COOP/COEP)
     ortLib.env.wasm.proxy = false;
     const opciones = { executionProviders: ["wasm"] as const };
     const [morfologia, gate] = await Promise.all([
       ortLib.InferenceSession.create(
-        "/modelos/f22_morfologia.onnx",
+        `${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/modelos/f22_morfologia.onnx`,
         opciones,
       ),
-      ortLib.InferenceSession.create("/modelos/f22_gate_paced.onnx", opciones),
+      ortLib.InferenceSession.create(`${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/modelos/f22_gate_paced.onnx`, opciones),
     ]);
     return { morfologia, gate };
   })();

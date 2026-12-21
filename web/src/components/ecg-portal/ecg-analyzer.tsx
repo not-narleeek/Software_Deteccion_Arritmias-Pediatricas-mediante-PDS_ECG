@@ -1429,7 +1429,7 @@ export function EcgAnalyzer() {
         <div className="flex h-12 items-center gap-2.5 border-b border-neutral-100 bg-white px-3 sm:gap-3 sm:px-4">
           <span className="flex items-center gap-1.5">
             <img
-              src="/images/logo-proyecto.svg"
+              src={`${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/images/logo-proyecto.svg`}
               alt=""
               className="h-6 w-6 shrink-0 rounded-md"
               aria-hidden="true"

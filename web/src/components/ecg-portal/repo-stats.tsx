@@ -31,10 +31,10 @@ export function RepoStats() {
 
   useEffect(() => {
     let vivo = true;
-    fetch("/api/repo-info")
+    fetch("https://api.github.com/repos/not-narleeek/Software_Deteccion_Arritmias-Pediatricas-mediante-PDS_ECG")
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error("sin respuesta"))))
-      .then((data: InfoRepo) => {
-        if (vivo) setInfo(data);
+      .then((data) => {
+        if (vivo) setInfo({ ok: true, estrellas: data.stargazers_count, forks: data.forks_count, issuesAbiertos: data.open_issues_count, actualizado: data.pushed_at });
       })
       .catch(() => {
         if (vivo) setInfo({ ok: false });

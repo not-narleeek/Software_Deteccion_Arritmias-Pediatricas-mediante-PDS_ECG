@@ -45,3 +45,6 @@ web/server.log
 web/*.tsbuildinfo
 web/public/modelos/*.onnx
 web/public/modelos/ort/
+
+# Exportación estática Next.js
+web/out/
