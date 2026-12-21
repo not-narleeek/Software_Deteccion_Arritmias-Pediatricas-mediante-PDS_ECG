@@ -53,7 +53,7 @@ export function EcgMockup() {
         <div className="flex h-10 items-center gap-3 border-b border-neutral-100 px-3 text-[11px]">
           <span className="flex items-center gap-1.5">
             <img
-              src="/images/logo-proyecto.svg"
+              src={`${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/images/logo-proyecto.svg`}
               alt=""
               className="h-5 w-5 rounded-[5px]"
               aria-hidden="true"

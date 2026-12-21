@@ -40,7 +40,7 @@ export const metadata: Metadata = {
     type: "website",
   },
   icons: {
-    icon: [{ url: "/images/logo-proyecto.svg", type: "image/svg+xml" }],
+    icon: [{ url: `${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/images/logo-proyecto.svg`, type: "image/svg+xml" }],
   },
 };
 
